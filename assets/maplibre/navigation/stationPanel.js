@@ -58,7 +58,6 @@ let isRoutePreviewOpen = false;
 let routePreviewRequestId = 0;
 let routePreviewData = null;
 let multimodalJourneyPlan = null;
-let isRouteCalculationPending = false;
 let activeRouteCalculationRequestId = null;
 let routePreviewAbortController = null;
 let isPlannerNavigationStarting = false;
@@ -485,7 +484,6 @@ function cancelPlannerCalculation() {
 
     if (activeRouteCalculationRequestId !== null) {
         activeRouteCalculationRequestId = null;
-        isRouteCalculationPending = false;
         routePlannerController?.setCalculating(false);
     }
 }
@@ -1209,7 +1207,7 @@ async function startNavigationSession(
 export function initStationPanel(
     map,
     styleReady,
-    { getStationSnapshot, multimodalRoutePlanner } = {},
+    { multimodalRoutePlanner } = {},
 ) {
     element = document.querySelector('#station-content');
     paneElement = document.querySelector('#maplibre-station-panel');
@@ -1225,9 +1223,6 @@ export function initStationPanel(
     ) {
         return;
     }
-
-    const readStationSnapshot =
-        typeof getStationSnapshot === 'function' ? getStationSnapshot : () => null;
 
     navigationEngine = createNavigationEngine({
         updateNavigationPosition: (gpsPosition, displayedPosition) =>
@@ -1413,7 +1408,6 @@ export function initStationPanel(
     paneController.bindSearchEvents();
 
     return {
-        getStationSnapshot: readStationSnapshot,
         updateAvailability: updateStationAvailability,
         setRouteSearchApi: (searchApi) =>
             routePlannerController?.setSearchApi(searchApi),
@@ -1792,7 +1786,10 @@ async function calculatePlannerRoute(map, styleReady, multimodalRoutePlanner) {
         return;
     }
 
-    if (isRouteCalculationPending || isPlannerNavigationStarting) {
+    if (
+        activeRouteCalculationRequestId !== null ||
+        isPlannerNavigationStarting
+    ) {
         return;
     }
 
@@ -1816,7 +1813,6 @@ async function calculatePlannerRoute(map, styleReady, multimodalRoutePlanner) {
     }
 
     const requestId = ++routePreviewRequestId;
-    isRouteCalculationPending = true;
     activeRouteCalculationRequestId = requestId;
     routePreviewAbortController = new AbortController();
     let routeOrigin = origin;
@@ -2066,7 +2062,6 @@ async function calculatePlannerRoute(map, styleReady, multimodalRoutePlanner) {
         setPlannerCalculationMessage(message, true);
     } finally {
         if (activeRouteCalculationRequestId === requestId) {
-            isRouteCalculationPending = false;
             activeRouteCalculationRequestId = null;
             routePreviewAbortController = null;
             routePlannerController?.setCalculating(false);

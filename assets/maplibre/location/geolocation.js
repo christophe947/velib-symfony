@@ -4,7 +4,6 @@ import { findNearbyStations } from '../search/nearbyStations.js';
 import { renderSearchResults } from '../search/searchResults.js';
 
 const userMarkers = new WeakMap();
-let userPosition = null;
 
 export function showUserMarker(map, position) {
     let userMarkerState = userMarkers.get(map);
@@ -218,11 +217,6 @@ export function initGeolocation({
                 const latitude = position.coords.latitude;
                 const longitude = position.coords.longitude;
 
-                userPosition = {
-                    latitude,
-                    longitude,
-                };
-
                 map.flyTo({
                     center: [longitude, latitude],
                     zoom: 15,
@@ -296,7 +290,7 @@ export function requestUserPosition({ maximumAge = 60000 } = {}) {
 
         navigator.geolocation.getCurrentPosition(
             (position) => {
-                userPosition = {
+                const userPosition = {
                     latitude: position.coords.latitude,
                     longitude: position.coords.longitude,
                     accuracy: position.coords.accuracy,

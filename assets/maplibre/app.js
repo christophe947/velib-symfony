@@ -82,7 +82,6 @@ styleReady.catch((error) => {
 });
 
 const stationPanel = initStationPanel(map, styleReady, {
-    getStationSnapshot,
     multimodalRoutePlanner,
 });
 
