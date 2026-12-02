@@ -1,6 +1,8 @@
 let isCompassActive = false;
 
 let hasCompassAccess = false;
+let permissionRequest = null;
+let compassRequestId = 0;
 
 let lastReading = null;
 
@@ -55,6 +57,7 @@ function getCompassHeading(event) {
  * Démarre l'écoute du capteur d'orientation.
  */
 export async function startCompass(onReading, onError) {
+    const requestId = ++compassRequestId;
     // Actualise les callbacks à chaque appel.
     onReadingCallback = onReading;
     onErrorCallback = onError;
@@ -77,13 +80,23 @@ export async function startCompass(onReading, onError) {
             typeof DeviceOrientationEvent.requestPermission === 'function' &&
             !hasCompassAccess
         ) {
-            const permission = await DeviceOrientationEvent.requestPermission();
+            // Lance la demande dans le geste utilisateur et partage son résultat.
+            permissionRequest ??= DeviceOrientationEvent.requestPermission()
+                .then((permission) => {
+                    if (permission !== 'granted') {
+                        throw new Error('L’autorisation du capteur a été refusée.');
+                    }
 
-            if (permission !== 'granted') {
-                throw new Error('L’autorisation du capteur a été refusée.');
+                    hasCompassAccess = true;
+                })
+                .finally(() => {
+                    permissionRequest = null;
+                });
+            await permissionRequest;
+
+            if (requestId !== compassRequestId) {
+                return;
             }
-
-            hasCompassAccess = true;
         }
 
         // Fonction appelée à chaque nouvelle mesure.
@@ -125,6 +138,10 @@ export async function startCompass(onReading, onError) {
 
         console.log('🧭 Écoute du capteur démarrée.');
     } catch (error) {
+        if (requestId !== compassRequestId) {
+            return;
+        }
+
         console.error('Impossible de démarrer le capteur :', error);
 
         //onError?.(error);
@@ -136,6 +153,8 @@ export async function startCompass(onReading, onError) {
  * Arrête l'écoute du capteur d'orientation.
  */
 export function stopCompass() {
+    compassRequestId++;
+
     if (!isCompassActive || !orientationHandler) {
         return;
     }
