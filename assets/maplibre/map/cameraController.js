@@ -66,7 +66,7 @@ export function createCameraController(
     }
 
     function updateGpsNavigationHeading(position) {
-        if (navigationMode !== 'bicycle') {
+        if (navigationMode !== 'bicycle' || !position) {
             return false;
         }
 

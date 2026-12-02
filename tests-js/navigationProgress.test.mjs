@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -484,4 +485,184 @@ test('multimodal arrival detection resumes on the real engine after successful r
     assert.equal(controllerEvents.at(-1).type, 'dropoff-reached');
     assert.equal(await controller.confirmDropoff(), true);
     assert.equal(controller.getState().phase, 'completed');
+});
+
+test('confirms pickup before the first GPS fix and then orients bicycle navigation', async (t) => {
+    // Load the real map and marker wiring with a browser and MapLibre double.
+    await Promise.all(['map', 'location', 'search', 'shared'].map((directory) =>
+        cp(new URL(directory, sourceRoot), join(moduleDirectory, directory), { recursive: true }),
+    ));
+    await Promise.all([
+        'map.js',
+        'map/layers/communeLayer.js',
+        'map/layers/routeLayer.js',
+        'map/layers/zoneLayer.js',
+        'location/geolocation.js',
+    ].map(async (path) => {
+        const source = await readFile(new URL(path, sourceRoot), 'utf8');
+        await writeFile(join(moduleDirectory, path), source.replace(
+            "import * as maplibregl from '/maplibre-assets/maplibre-gl.mjs';",
+            'const maplibregl = globalThis.__navigationMaplibre;',
+        ));
+    }));
+    await Promise.all(['geography/zones.js', 'navigation/compass.js', 'navigation/navigationSession.js'].map((path) =>
+        cp(new URL(path, sourceRoot), join(moduleDirectory, path)),
+    ));
+
+    const markers = [];
+    const frames = new Map();
+    let frameId = 0;
+    class MapDouble extends EventEmitter {
+        bearing = 0;
+        addControl(control) { control.onAdd(this); }
+        getCanvasContainer() { return { addEventListener() {}, ownerDocument: document }; }
+        getPitch() { return 55; }
+        getCenter() { return { lng: 0, lat: 0, distanceTo: () => 0 }; }
+        getBearing() { return this.bearing; }
+        jumpTo({ bearing }) { this.bearing = bearing; }
+    }
+
+    const browser = {
+        window: {},
+        document: {
+            addEventListener() {},
+            createElement() {
+                const classes = new Set();
+                return {
+                    append() {},
+                    appendChild() {},
+                    addEventListener() {},
+                    setAttribute() {},
+                    classList: {
+                        toggle: (name, enabled) => enabled ? classes.add(name) : classes.delete(name),
+                        remove: (name) => classes.delete(name),
+                        contains: (name) => classes.has(name),
+                    },
+                };
+            },
+        },
+        requestAnimationFrame(callback) {
+            frames.set(++frameId, callback);
+            return frameId;
+        },
+        cancelAnimationFrame(id) { frames.delete(id); },
+        __navigationMaplibre: {
+            Map: MapDouble,
+            Marker: class {
+                constructor({ element }) {
+                    this.element = element;
+                    this.rotation = 0;
+                    markers.push(this);
+                }
+                setLngLat(coordinates) { this.coordinates = coordinates; return this; }
+                setPopup() { return this; }
+                addTo() { return this; }
+                setRotation(rotation) { this.rotation = rotation; return this; }
+            },
+            Popup: class {
+                setText() { return this; }
+            },
+        },
+    };
+    for (const [key, value] of Object.entries(browser)) {
+        const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+        Object.defineProperty(globalThis, key, { configurable: true, value });
+        t.after(() => previous
+            ? Object.defineProperty(globalThis, key, previous)
+            : delete globalThis[key]);
+    }
+
+    const mapModule = await import(pathToFileURL(join(moduleDirectory, 'map.js')).href);
+    const { NavigationSession } = await import(
+        pathToFileURL(join(moduleDirectory, 'navigation/navigationSession.js')).href
+    );
+    const { map, styleReady } = mapModule.createMap();
+    map.emit('style.load');
+    await styleReady;
+    map.emit('pitch');
+
+    const engine = createNavigationEngine({
+        updateNavigationPosition: (...positions) => mapModule.updateNavigationPosition(map, ...positions),
+        updateWalkingRoute() {},
+        updateRouteSummary() {},
+    });
+    let onFix;
+    let watchStarts = 0;
+    let oneShotRequests = 0;
+    const session = new NavigationSession({
+        navigationEngine: engine,
+        gps: {
+            requestPosition() { oneShotRequests++; throw new Error('Unexpected one-shot GPS request'); },
+            startWatchingPosition(callback) { watchStarts++; onFix = callback; return 1; },
+            clearWatch() {},
+        },
+        mapEffects: {
+            drawNavigationRoute() {},
+            clearPlannerRoutePreview() {},
+            clearNavigation: () => mapModule.setNavigationActive(false, null, null, map),
+            showUserPosition: (position) => mapModule.showUserMarker(map, position),
+            setUserFollowing: mapModule.setUserFollowing,
+            startBackgroundTracking() {},
+            stopBackgroundTracking() {},
+            setNavigationActive: (position, mode) => mapModule.setNavigationActive(true, position, mode, map),
+            setNavigationMode: (mode, position) => mapModule.setNavigationTravelMode(map, mode, position),
+            showNavigationDestination() {},
+        },
+        compass: { async activate() {}, stop() {}, reactivateIfEligible() {} },
+        wakeLock: { start() {}, stop() {} },
+    });
+    const journey = new MultimodalNavigationController({
+        navigationSession: session,
+        navigationEngine: engine,
+    });
+    const pickup = { id: 'pickup', longitude: 0.001, latitude: 0 };
+    const dropoff = { id: 'dropoff', longitude: 0.002, latitude: 0 };
+
+    assert.equal(await journey.start({
+        id: 'pickup-before-gps',
+        pickupStation: pickup,
+        dropoffStation: dropoff,
+        segments: [{
+            mode: 'pedestrian',
+            origin: { longitude: 0, latitude: 0 },
+            destination: pickup,
+            geometry: routeCoordinates(0, pickup.longitude),
+            transfer: { type: 'pickup', stationId: pickup.id },
+        }, {
+            mode: 'bicycle',
+            origin: pickup,
+            destination: dropoff,
+            geometry: routeCoordinates(pickup.longitude, dropoff.longitude),
+            transfer: { type: 'dropoff', stationId: dropoff.id },
+        }],
+    }), true);
+    assert.equal(engine.getNavigationMode(), 'pedestrian');
+    assert.equal(session.getLastKnownPosition(), null);
+    assert.equal(journey.reportMilestoneReached(), true);
+    assert.equal(journey.getState().phase, 'awaiting-pickup-confirmation');
+    assert.equal(await journey.confirmPickup(), true);
+    assert.equal(journey.getState().phase, 'navigating');
+    assert.equal(journey.getState().segmentIndex, 1);
+    assert.equal(engine.getNavigationMode(), 'bicycle');
+    assert.equal(map.getBearing(), 0);
+    assert.equal(markers.length, 0);
+    assert.equal(watchStarts, 1);
+    assert.equal(oneShotRequests, 0);
+
+    const firstFix = { ...gpsPosition(0.0012), speed: 5, heading: 90 };
+    onFix(firstFix);
+    assert.equal(markers.length, 1);
+    const [marker] = markers;
+    assert.equal(marker.element.classList.contains('is-bicycle-navigation'), true);
+    assert.deepEqual(marker.coordinates, [firstFix.longitude, firstFix.latitude]);
+    assert.ok(marker.rotation > 0 && marker.rotation <= firstFix.heading);
+    let timestamp = performance.now();
+    for (let frame = 0; frame < 60 && frames.size; frame++) {
+        const pending = [...frames.values()];
+        frames.clear();
+        timestamp += 1000 / 60;
+        pending.forEach((callback) => callback(timestamp));
+    }
+    assert.ok(Math.abs(map.getBearing() - marker.rotation) <= 0.5);
+    assert.equal(journey.stop(), true);
 });
