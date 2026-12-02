@@ -4,7 +4,10 @@ import {
     getStationsForZone,
 } from '../geography/zones.js';
 import { setUserFollowing } from '../map.js';
-import { subscribeToDisplayMode } from '../shared/state.js';
+import {
+    subscribeToDisplayMode,
+    subscribeToSelectedStation,
+} from '../shared/state.js';
 import { classifySearch } from './searchIntent.js';
 import {
     rankStationResults,
@@ -17,13 +20,18 @@ import {
     searchNearbyStations,
 } from './locationSearch.js';
 import { geocodeCandidates } from './geocoding.js';
-import { initGeolocation } from '../location/geolocation.js';
+import { findNearbyStations } from './nearbyStations.js';
+import {
+    requestUserPosition,
+    showUserMarker,
+} from '../location/geolocation.js';
 
 
 export async function initSearch(map) {
     const input = document.getElementById('map-search-input');
     const results = document.getElementById('map-search-results');
     const clearButton = document.getElementById('map-search-clear');
+    const locationButton = document.getElementById('map-search-location');
 
     if (!input || !results) {
         return;
@@ -77,6 +85,26 @@ export async function initSearch(map) {
     let searchVersion = 0;
     let displayedStations = [];
     let currentMode = 'bikes';
+
+    function beginSearchIntent() {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+        if (locationButton) {
+            locationButton.disabled = false;
+        }
+        return ++searchVersion;
+    }
+
+    function clearSearchResults() {
+        results.innerHTML = '';
+        results.style.display = 'none';
+        displayedStations = [];
+    }
+
+    function closeSearchResults() {
+        beginSearchIntent();
+        clearSearchResults();
+    }
 
     function updateStations(updatedStations) {
         if (!Array.isArray(updatedStations)) {
@@ -257,6 +285,7 @@ export async function initSearch(map) {
         currentMode = mode;
         updateSearchResultAvailability(results, displayedStations, currentMode);
     });
+    subscribeToSelectedStation(closeSearchResults);
 
     // Un seul gestionnaire de clic pour tous les résultats.
     results.addEventListener('click', (event) => {
@@ -274,13 +303,6 @@ export async function initSearch(map) {
             return;
         }
 
-        clearTimeout(debounceTimer);
-        debounceTimer = null;
-        searchVersion += 1;
-
-        results.innerHTML = '';
-        results.style.display = 'none';
-
         // Désactive le suivi caméra lors de la sélection d'une station.
         setUserFollowing(false);
 
@@ -295,18 +317,7 @@ export async function initSearch(map) {
     document.addEventListener('click', (event) => {
         if (!event.target.closest('#map-search')) {
             const hasResults = displayedStations.length > 0;
-            const hasPendingSearch = debounceTimer !== null ||
-                results.style.display === 'block';
-
-            if (hasPendingSearch) {
-                clearTimeout(debounceTimer);
-                debounceTimer = null;
-                searchVersion += 1;
-            }
-
-            results.innerHTML = '';
-            results.style.display = 'none';
-            displayedStations = [];
+            closeSearchResults();
 
             if (hasResults) {
                 document.dispatchEvent(new Event('search:results:close'));
@@ -315,9 +326,7 @@ export async function initSearch(map) {
     });
 
     input.addEventListener('input', () => {
-        clearTimeout(debounceTimer);
-
-        const version = ++searchVersion;
+        const version = beginSearchIntent();
         const query = input.value.replace(/\s+/g, ' ').trim();
 
         if (clearButton) {
@@ -325,9 +334,7 @@ export async function initSearch(map) {
         }
 
         if (!query) {
-            results.innerHTML = '';
-            results.style.display = 'none';
-            displayedStations = [];
+            clearSearchResults();
             return;
         }
 
@@ -418,15 +425,55 @@ export async function initSearch(map) {
         input.focus();
     });
 
-    initGeolocation({
-        map,
-        getStations: () => stations,
-        getDisplayMode: () => currentMode,
-        results,
-        input,
-        onDisplayedStations: (stationsToDisplay) => {
-            displayedStations = stationsToDisplay;
-        },
+    locationButton?.addEventListener('click', async () => {
+        const version = beginSearchIntent();
+        locationButton.disabled = true;
+        input.value = '';
+        if (clearButton) {
+            clearButton.hidden = true;
+        }
+        displayedStations = [];
+        results.innerHTML = `
+            <div class="search-results-section-title">Recherche de votre position…</div>
+        `;
+        results.style.display = 'block';
+
+        try {
+            const position = await requestUserPosition();
+            if (version !== searchVersion) {
+                return;
+            }
+
+            const { latitude, longitude } = position;
+            map.flyTo({ center: [longitude, latitude], zoom: 15 });
+            showUserMarker(map, position);
+
+            const nearbyStations = findNearbyStations(latitude, longitude, stations, 8, 3000);
+            displayedStations = renderSearchResults(results, [], [{
+                label: 'Votre position',
+                city: '',
+                score: 1,
+                stations: nearbyStations,
+            }], currentMode);
+            document.dispatchEvent(new Event('search:results'));
+        } catch (error) {
+            if (version !== searchVersion) {
+                return;
+            }
+
+            const message = error?.message === 'Geolocation unavailable'
+                ? 'La géolocalisation n’est pas disponible sur ce navigateur.'
+                : error?.code === 1
+                  ? 'Autorise la localisation dans ton navigateur pour voir les stations proches.'
+                  : 'Ta position n’a pas pu être récupérée. Réessaie dans un instant.';
+            results.innerHTML = `
+                <div class="search-results-section-title">${message}</div>
+            `;
+        } finally {
+            if (version === searchVersion) {
+                locationButton.disabled = false;
+            }
+        }
     });
 
     void loadGeographicData(stations)

@@ -76,7 +76,7 @@ class MapDouble extends EventEmitter {
     }
 }
 
-async function createHarness(t, loadGeo, addressReady) {
+async function createHarness(t, loadGeo, addressReady, { delayLocation = false } = {}) {
     const directory = await mkdtemp(join(tmpdir(), 'velib-geographic-bootstrap-'));
     t.after(() => rm(directory, { recursive: true, force: true }));
     await cp(source, directory, { recursive: true });
@@ -105,14 +105,19 @@ async function createHarness(t, loadGeo, addressReady) {
         createElement,
     });
     const requests = [];
+    const pendingLocations = [];
     let locationRequests = 0;
     const globals = {
         document,
         window: { stations: [initialStation] },
         navigator: { geolocation: {
-            getCurrentPosition(callback) {
+            getCurrentPosition(callback, onError, options) {
                 locationRequests++;
-                callback({ coords: initialStation });
+                if (delayLocation) {
+                    pendingLocations.push({ callback, onError, options });
+                } else {
+                    callback({ coords: initialStation });
+                }
             },
         } },
         fetch: async (target) => {
@@ -161,9 +166,20 @@ async function createHarness(t, loadGeo, addressReady) {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const { map, styleReady, updateStationData } = createMap();
     const searchApi = await initSearch(map);
+    // Same bridge as app.js for a station selected from the result list.
+    document.addEventListener('station:selected', ({ detail: station }) => {
+        state.setSelectedStation(station);
+        map.flyTo({ center: [station.longitude, station.latitude], zoom: 16 });
+    });
+
+    function click(element, target) {
+        const event = new Event('click');
+        Object.defineProperty(event, 'target', { value: target });
+        element.dispatchEvent(event);
+    }
 
     return {
-        map, results, updateStationData, searchApi, requests, state,
+        map, results, locationButton, updateStationData, searchApi, requests, state, pendingLocations,
         get locationRequests() { return locationRequests; },
         async loadStyle() {
             map.emit('style.load');
@@ -175,7 +191,17 @@ async function createHarness(t, loadGeo, addressReady) {
             t.mock.timers.tick(300);
             await setImmediate();
         },
-        locate() { locationButton.dispatchEvent(new Event('click')); },
+        async locate() {
+            locationButton.dispatchEvent(new Event('click'));
+            await setImmediate();
+        },
+        closeSearch() { click(document, { closest: () => null }); },
+        clickResult() {
+            click(results, { closest: () => ({ dataset: { stationIndex: '0' } }) });
+        },
+        publishResultSelection() {
+            document.dispatchEvent(new CustomEvent('station:selected', { detail: initialStation }));
+        },
     };
 }
 
@@ -204,7 +230,7 @@ test('stations and search are available while shared contours load and retain th
 
     await app.search('Station des Lilas');
     assert.match(results.innerHTML, /Stations correspondantes/);
-    app.locate();
+    await app.locate();
     assert.match(results.innerHTML, /Votre position/);
     assert.equal(app.locationRequests, 1);
 
@@ -245,7 +271,7 @@ test('stations and search are available while shared contours load and retain th
     await setImmediate();
     assert.match(results.innerHTML, /10 Rue des Fleurs/);
     assert.match(results.innerHTML, /Station rénovée/);
-    app.locate();
+    await app.locate();
     assert.equal(app.locationRequests, 2);
     await app.search('Les Lilas');
     assert.match(results.innerHTML, /search-zone-result/);
@@ -270,7 +296,7 @@ for (const [failure, response] of [
         assert.match(app.results.innerHTML, /Stations correspondantes/);
         await app.search('10 Rue des Fleurs');
         assert.match(app.results.innerHTML, /10 Rue des Fleurs/);
-        app.locate();
+        await app.locate();
         assert.equal(app.locationRequests, 1);
         assert.match(app.results.innerHTML, /Votre position/);
     });
@@ -288,4 +314,115 @@ test('loads both geographic layers after a shared retry of a transient failure',
     assert.ok(app.map.getSource('communes'));
     assert.ok(app.map.getSource('arrondissements'));
     assert.equal(app.requests.filter((url) => url === '/data/arrondissements.geojson').length, 1);
+});
+
+const loadContours = (url) => url.includes('arrondissements') ? arrondissement : commune;
+const gpsFix = { coords: { latitude: 48.801, longitude: 2.401 } };
+
+test('a later text query supersedes an in-flight GPS search', async (t) => {
+    const app = await createHarness(t, loadContours, undefined, { delayLocation: true });
+    await app.loadStyle();
+    await app.locate();
+    assert.equal(app.locationButton.disabled, true);
+    await app.search('10 Rue des Fleurs');
+    assert.equal(app.locationButton.disabled, false);
+    assert.match(app.results.innerHTML, /10 Rue des Fleurs/);
+    const latestHtml = app.results.innerHTML;
+
+    app.pendingLocations[0].callback(gpsFix);
+    await setImmediate();
+    assert.equal(app.results.innerHTML, latestHtml);
+    assert.equal(app.map.flight, undefined);
+});
+
+test('a GPS intent supersedes text geocoding in flight', async (t) => {
+    let resolveAddress;
+    const addressReady = new Promise((resolve) => { resolveAddress = resolve; });
+    const app = await createHarness(t, loadContours, addressReady, { delayLocation: true });
+    await app.loadStyle();
+    await app.search('10 Rue des Fleurs');
+    assert.ok(app.requests.some((url) => url.includes('index=address')));
+    await app.locate();
+    app.pendingLocations[0].callback(gpsFix);
+    await setImmediate();
+
+    assert.match(app.results.innerHTML, /Votre position/);
+    assert.deepEqual(app.map.flight, { center: [2.401, 48.801], zoom: 15 });
+    assert.equal(app.locationButton.disabled, false);
+    const latestHtml = app.results.innerHTML;
+
+    resolveAddress();
+    await setImmediate();
+    assert.equal(app.results.innerHTML, latestHtml);
+    assert.deepEqual(app.map.flight, { center: [2.401, 48.801], zoom: 15 });
+});
+
+test('closing during GPS allows a new intent and ignores a late GPS rejection', async (t) => {
+    const app = await createHarness(t, loadContours, undefined, { delayLocation: true });
+    await app.loadStyle();
+    await app.locate();
+    app.closeSearch();
+    assert.equal(app.results.style.display, 'none');
+    assert.equal(app.locationButton.disabled, false);
+
+    await app.locate();
+    app.pendingLocations[0].onError({ code: 1 });
+    await setImmediate();
+    assert.match(app.results.innerHTML, /Recherche de votre position/);
+    assert.equal(app.locationButton.disabled, true);
+    assert.equal(app.map.flight, undefined);
+    app.pendingLocations[1].callback(gpsFix);
+    await setImmediate();
+    assert.match(app.results.innerHTML, /Votre position/);
+    assert.equal(app.locationButton.disabled, false);
+});
+
+test('station selection from the list invalidates an in-flight GPS search', async (t) => {
+    const app = await createHarness(t, loadContours, undefined, { delayLocation: true });
+    await app.loadStyle();
+    await app.search('Station des Lilas');
+    app.clickResult();
+    assert.deepEqual(app.map.flight, { center: [2.4, 48.8], zoom: 16 });
+    assert.equal(app.results.style.display, 'none');
+
+    await app.locate();
+    // The GPS loader replaces the list. Deliver the selection event directly.
+    app.publishResultSelection();
+    app.pendingLocations[0].callback(gpsFix);
+    await setImmediate();
+    assert.equal(app.results.innerHTML, '');
+    assert.equal(app.locationButton.disabled, false);
+    assert.deepEqual(app.map.flight, { center: [2.4, 48.8], zoom: 16 });
+});
+
+test('clicking a map station invalidates GPS without a document selection event', async (t) => {
+    const app = await createHarness(t, loadContours, undefined, { delayLocation: true });
+    await app.loadStyle();
+    await app.locate();
+    app.map.emit('click:stations', { features: app.map.getSource('stations').data.features });
+    app.pendingLocations[0].callback(gpsFix);
+    await setImmediate();
+    assert.equal(app.map.filters.get('station-selected').at(-1), '42');
+    assert.equal(app.results.style.display, 'none');
+    assert.equal(app.locationButton.disabled, false);
+    assert.equal(app.map.flight, undefined);
+});
+
+test('an older GPS fix arriving last cannot replace a newer GPS fix', async (t) => {
+    const app = await createHarness(t, loadContours, undefined, { delayLocation: true });
+    await app.loadStyle();
+    await app.locate();
+    app.closeSearch();
+    await app.locate();
+    app.pendingLocations[1].callback(gpsFix);
+    await setImmediate();
+    const latestHtml = app.results.innerHTML;
+
+    app.pendingLocations[0].callback({ coords: initialStation });
+    await setImmediate();
+    assert.equal(app.results.innerHTML, latestHtml);
+    assert.deepEqual(app.map.flight, { center: [2.401, 48.801], zoom: 15 });
+    assert.deepEqual(app.pendingLocations[1].options, {
+        enableHighAccuracy: true, timeout: 10000, maximumAge: 60000,
+    });
 });
