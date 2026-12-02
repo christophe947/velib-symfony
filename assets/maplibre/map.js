@@ -356,35 +356,24 @@ export function createMap() {
         pendingStationsGeoJSON = geoJSON;
     };
 
-    map.on('load', async () => {
-        //map.resize();
-
+    void styleReady.then(async () => {
         map.addSource('stations', {
             type: 'geojson',
             data: pendingStationsGeoJSON ?? initialStationsGeoJSON,
         });
         pendingStationsGeoJSON = null;
-
-        let geographicData;
-
-        try {
-            geographicData = await loadGeographicData(window.stations ?? []);
-        } catch (error) {
-            console.error(
-                'Impossible d’initialiser les couches géographiques de la carte :',
-                error,
-            );
-            return;
-        }
-
-        const { communes, arrondissementsWithStationCount } = geographicData;
-
-        addCommuneLayer(map, communes);
-
-        addZoneLayer(map, arrondissementsWithStationCount);
-
         addStationLayer(map, 'bikes');
 
+        const { communes, arrondissementsWithStationCount } =
+            await loadGeographicData(stations);
+
+        addCommuneLayer(map, communes, 'station-selected-halo');
+        addZoneLayer(map, arrondissementsWithStationCount, 'station-selected-halo');
+        map.moveLayer('station-overview-points', 'commune-count-shadow');
+    }, () => {
+        // L’échec du style est déjà signalé par l’appelant.
+    }).catch((error) => {
+        console.error('Impossible d’initialiser les couches de la carte :', error);
     });
 
     return { map, styleReady, updateStationData };

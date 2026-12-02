@@ -245,30 +245,6 @@ export async function initSearch(map) {
         resolveRouteCandidate,
     };
 
-    let geographicData;
-
-    try {
-        geographicData = await loadGeographicData(stations);
-    } catch (error) {
-        console.error(
-            'Impossible d’initialiser la recherche géographique :',
-            error,
-        );
-        results.textContent =
-            'Les données géographiques sont indisponibles. Recharge la page pour réessayer.';
-        results.style.display = 'block';
-        return routeSearchApi;
-    }
-
-    results.textContent = '';
-    results.style.display = 'none';
-
-    const { arrondissementsWithStationCount, communes: communesData } =
-        geographicData;
-
-    zones = arrondissementsWithStationCount.features;
-    communes = communesData.features ?? [];
-
     input.addEventListener('focus', () => {
         document.dispatchEvent(new Event('search:focus'));
     });
@@ -452,6 +428,15 @@ export async function initSearch(map) {
             displayedStations = stationsToDisplay;
         },
     });
+
+    void loadGeographicData(stations)
+        .then(({ arrondissementsWithStationCount, communes: communesData }) => {
+            zones = arrondissementsWithStationCount.features;
+            communes = communesData.features ?? [];
+        })
+        .catch((error) => {
+            console.error('Impossible d’initialiser la recherche géographique :', error);
+        });
 
     return routeSearchApi;
 }

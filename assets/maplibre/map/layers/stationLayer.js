@@ -61,7 +61,6 @@ export function addStationLayer(map, displayMode = 'bikes') {
                 'circle-opacity': 0.7,
             },
         },
-        'commune-count-shadow',
     );
 
     map.addLayer({

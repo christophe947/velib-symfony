@@ -515,6 +515,14 @@ test('confirms pickup before the first GPS fix and then orients bicycle navigati
     class MapDouble extends EventEmitter {
         bearing = 0;
         addControl(control) { control.onAdd(this); }
+        addSource() {}
+        addLayer() {}
+        moveLayer() {}
+        setPaintProperty() {}
+        setLayoutProperty() {}
+        on(type, layerOrHandler, handler) {
+            return handler ? this : super.on(type, layerOrHandler);
+        }
         getCanvasContainer() { return { addEventListener() {}, ownerDocument: document }; }
         getPitch() { return 55; }
         getCenter() { return { lng: 0, lat: 0, distanceTo: () => 0 }; }
@@ -524,6 +532,13 @@ test('confirms pickup before the first GPS fix and then orients bicycle navigati
 
     const browser = {
         window: {},
+        async fetch() {
+            return {
+                ok: true,
+                status: 200,
+                async text() { return '{"type":"FeatureCollection","features":[]}'; },
+            };
+        },
         document: {
             addEventListener() {},
             createElement() {

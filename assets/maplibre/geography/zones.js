@@ -61,13 +61,22 @@ async function fetchGeographicJson(url, description) {
             );
         }
 
+        let data;
         try {
-            return JSON.parse(responseBody);
+            data = JSON.parse(responseBody);
         } catch (error) {
             throw new Error(
                 `Impossible de décoder le GeoJSON pour ${description} : JSON invalide (${error.message}).`,
             );
         }
+
+        if (data?.type !== 'FeatureCollection' || !Array.isArray(data.features)) {
+            throw new Error(
+                `Impossible de charger ${description} : collection GeoJSON invalide.`,
+            );
+        }
+
+        return data;
     }
 }
 

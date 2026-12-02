@@ -2,7 +2,7 @@ import * as maplibregl from '/maplibre-assets/maplibre-gl.mjs';
 import { zonesToPointsGeoJSON } from '../../geography/zones.js';
 import { getGeometryBounds } from '../../geography/geometry.js';
 
-export function addZoneLayer(map, zones) {
+export function addZoneLayer(map, zones, beforeId) {
     // Délimitations des arrondissements
     map.addSource('arrondissements', {
         type: 'geojson',
@@ -20,7 +20,7 @@ export function addZoneLayer(map, zones) {
             'fill-color': '#0d6efd',
             'fill-opacity': 0.065,
         },
-    });
+    }, beforeId);
 
     map.addLayer({
         id: 'arrondissement-line',
@@ -34,7 +34,7 @@ export function addZoneLayer(map, zones) {
             'line-width': 2,
             'line-opacity': 0.7,
         },
-    });
+    }, beforeId);
 
     // Points centraux pour les compteurs
     const zonePoints = zonesToPointsGeoJSON(zones);
@@ -69,7 +69,7 @@ export function addZoneLayer(map, zones) {
             'circle-blur': 0.6,
             'circle-translate': [0, 4],
         },
-    });
+    }, beforeId);
 
     // Cercle bleu
     map.addLayer({
@@ -97,7 +97,7 @@ export function addZoneLayer(map, zones) {
             'circle-stroke-width': 2,
             'circle-stroke-color': '#ffffff',
         },
-    });
+    }, beforeId);
 
     // Nombre de stations
     map.addLayer({
@@ -121,7 +121,7 @@ export function addZoneLayer(map, zones) {
             'text-halo-width': 0.35,
             'text-halo-blur': 0,
         },
-    });
+    }, beforeId);
 
     map.on('click', 'arrondissement-count', (event) => {
         const feature = event.features?.[0];

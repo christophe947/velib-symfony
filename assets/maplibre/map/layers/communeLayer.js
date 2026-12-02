@@ -55,7 +55,7 @@ function toMapLibreBounds(bounds) {
     return mapBounds;
 }
 
-export function addCommuneLayer(map, communes) {
+export function addCommuneLayer(map, communes, beforeId) {
     // Délimitations des communes
     map.addSource('communes', {
         type: 'geojson',
@@ -75,7 +75,7 @@ export function addCommuneLayer(map, communes) {
             'fill-color': '#4dabf7',
             'fill-opacity': 0.06,
         },
-    });
+    }, beforeId);
 
     map.addLayer({
         id: 'commune-line',
@@ -91,7 +91,7 @@ export function addCommuneLayer(map, communes) {
             'line-width': 2,
             'line-opacity': 0.65,
         },
-    });
+    }, beforeId);
 
     // Points centraux
     const communePoints = communesToPointsGeoJSON(communes);
@@ -128,7 +128,7 @@ export function addCommuneLayer(map, communes) {
             'circle-blur': 0.6,
             'circle-translate': [0, 4],
         },
-    });
+    }, beforeId);
     // Rond bleu clair
     map.addLayer({
         id: 'commune-count',
@@ -157,7 +157,7 @@ export function addCommuneLayer(map, communes) {
             'circle-stroke-width': 2,
             'circle-stroke-color': '#ffffff',
         },
-    });
+    }, beforeId);
 
     // Nombre de stations
     map.addLayer({
@@ -183,7 +183,7 @@ export function addCommuneLayer(map, communes) {
             'text-halo-width': 0.35,
             'text-halo-blur': 0,
         },
-    });
+    }, beforeId);
 
     // Clic sur une commune
     map.on('click', 'commune-count', (event) => {
