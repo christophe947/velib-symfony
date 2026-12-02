@@ -126,7 +126,7 @@ function buildRequests(query, type) {
     return uniqueRequests(requests);
 }
 
-async function fetchCandidates(request, { throwOnHttpError = false } = {}) {
+async function fetchCandidates(request) {
     const url = new URL(GEOCODING_URL);
 
     url.searchParams.set('q', request.query);
@@ -140,20 +140,16 @@ async function fetchCandidates(request, { throwOnHttpError = false } = {}) {
     const response = await fetch(url);
 
     if (!response.ok) {
-        if (throwOnHttpError) {
-            throw new Error(`Geocoding error: HTTP ${response.status}`);
-        }
-
-        return [];
+        throw new Error(`Geocoding error: HTTP ${response.status}`);
     }
 
     const data = await response.json();
 
-    if (throwOnHttpError && !Array.isArray(data.features)) {
+    if (!Array.isArray(data?.features)) {
         throw new TypeError('Invalid geocoding response.');
     }
 
-    return (data.features ?? [])
+    return data.features
         .filter((feature) => {
             const coordinates = feature.geometry?.coordinates;
 
@@ -183,57 +179,19 @@ async function fetchCandidates(request, { throwOnHttpError = false } = {}) {
         });
 }
 
-export async function geocodeCandidates(
-    query,
-    type,
-    { throwOnError = false } = {},
-) {
-    const cleanQuery = String(query).replace(/\s+/g, ' ').trim();
+async function fetchCandidateBatch(query, type) {
+    const requests = buildRequests(query, type);
+    const results = await Promise.allSettled(requests.map(fetchCandidates));
+    const failures = [];
+    const candidates = new Map();
 
-    if (cleanQuery.length < 3) {
-        return [];
-    }
-
-    const cacheKey = `${type}|${normalizeText(cleanQuery)}|${throwOnError}`;
-
-    if (cache.has(cacheKey)) {
-        return cache.get(cacheKey);
-    }
-
-    const requests = buildRequests(cleanQuery, type);
-
-    const pending = Promise.all(
-        requests.map(async (request) => {
-            try {
-                return {
-                    candidates: await fetchCandidates(request, {
-                        throwOnHttpError: throwOnError,
-                    }),
-                };
-            } catch (error) {
-                if (throwOnError) {
-                    return { error };
-                }
-
-                console.warn(
-                    `Échec du géocodage pour « ${request.query} ».`,
-                    error,
-                );
-
-                return { candidates: [] };
-            }
-        }),
-    ).then((results) => {
-        const failures = results.filter((result) => result.error);
-
-        if (throwOnError && failures.length === results.length) {
-            throw new Error('Geocoding is temporarily unavailable.');
+    results.forEach((result, index) => {
+        if (result.status === 'rejected') {
+            failures.push({ query: requests[index].query, error: result.reason });
+            return;
         }
 
-        const resultSets = results.map((result) => result.candidates ?? []);
-        const candidates = new Map();
-
-        resultSets.flat().forEach((candidate) => {
+        result.value.forEach((candidate) => {
             const key = [
                 normalizeText(candidate.label),
                 normalizeText(candidate.city),
@@ -247,20 +205,60 @@ export async function geocodeCandidates(
                 candidates.set(key, candidate);
             }
         });
+    });
 
-        return [...candidates.values()]
+    return {
+        candidates: [...candidates.values()]
             .sort((a, b) => b.score - a.score)
-            .slice(0, 10);
-    });
+            .slice(0, 10),
+        failures,
+        allFailed: failures.length === results.length,
+    };
+}
 
-    cache.set(cacheKey, pending);
-    pending.catch(() => {
-        if (cache.get(cacheKey) === pending) {
-            cache.delete(cacheKey);
-        }
-    });
+export async function geocodeCandidates(
+    query,
+    type,
+    { throwOnError = false } = {},
+) {
+    const cleanQuery = String(query).replace(/\s+/g, ' ').trim();
 
-    return pending;
+    if (cleanQuery.length < 3) {
+        return [];
+    }
+
+    const cacheKey = `${type}|${normalizeText(cleanQuery)}`;
+    let pending = cache.get(cacheKey);
+
+    if (!pending) {
+        pending = fetchCandidateBatch(cleanQuery, type);
+        cache.set(cacheKey, pending);
+        const evict = () => {
+            if (cache.get(cacheKey) === pending) {
+                cache.delete(cacheKey);
+            }
+        };
+        void pending.then(({ failures }) => {
+            // Un lot incomplet reste utilisable, mais la prochaine recherche doit pouvoir le retenter.
+            if (failures.length > 0) {
+                evict();
+            }
+        }, evict);
+    }
+
+    const { candidates, failures, allFailed } = await pending;
+
+    if (throwOnError && allFailed) {
+        throw new Error('Geocoding is temporarily unavailable.');
+    }
+
+    if (!throwOnError) {
+        failures.forEach(({ query, error }) => {
+            console.warn(`Échec du géocodage pour « ${query} ».`, error);
+        });
+    }
+
+    return candidates;
 }
 
 /*
