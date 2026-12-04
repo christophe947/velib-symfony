@@ -214,28 +214,78 @@ test('starts one-, two-, and three-segment plans using the real segment order', 
 test('walk → bicycle → walk requires explicit pickup and dropoff confirmations', async () => {
     const harness = createHarness();
     const plan = threeSegmentPlan();
-    await harness.controller.start(plan);
+    assert.equal(harness.controller.getState().isActive, false);
+    const starting = harness.controller.start(plan);
+    assert.equal(harness.controller.getState().phase, 'starting');
+    assert.equal(harness.controller.getState().isActive, true);
+    await starting;
 
     await emitArrival(harness, plan.segments[0]);
     assert.equal(harness.controller.getState().phase, 'awaiting-pickup-confirmation');
+    assert.equal(harness.controller.getState().isActive, true);
     assert.equal(harness.sessionEvents.filter((event) => event.type === 'activate').length, 0);
     assert.equal(harness.events.some((event) => event.type === 'pickup-confirmed'), false);
 
     assert.equal(await harness.controller.confirmPickup(), true);
     assert.equal(harness.controller.getState().segmentIndex, 1);
+    assert.equal(harness.controller.getState().segmentMode, 'bicycle');
     assert.equal(harness.currentMode(), 'bicycle');
 
     await emitArrival(harness, plan.segments[1]);
     assert.equal(harness.controller.getState().phase, 'awaiting-dropoff-confirmation');
+    assert.equal(harness.controller.getState().isActive, true);
     assert.equal(harness.controller.getState().segmentIndex, 1);
     assert.equal(await harness.controller.confirmDropoff(), true);
     assert.equal(harness.controller.getState().segmentIndex, 2);
+    assert.equal(harness.controller.getState().hasTransfer, false);
     assert.equal(harness.currentMode(), 'pedestrian');
 
     await emitArrival(harness, plan.segments[2]);
     assert.equal(harness.controller.getState().phase, 'completed');
+    assert.equal(harness.controller.getState().isActive, false);
     assert.equal(harness.events.filter((event) => event.type === 'destination-reached').length, 1);
     assert.equal(harness.sessionEvents.filter((event) => event.type === 'stop').length, 1);
+});
+
+test('exposes a small state and isolates event data between subscribers', async () => {
+    const { controller, events } = createHarness();
+    const plan = threeSegmentPlan();
+    const stationName = plan.pickupStation.name;
+    let observed;
+    controller.subscribe((event) => {
+        event.state.isActive = false;
+        if (event.segment) {
+            event.segment.distance = 100;
+        }
+        if (event.station) {
+            event.station.name = 'Modifiée';
+        }
+    });
+    controller.subscribe((event) => { observed = event; });
+
+    await controller.start(plan);
+    const state = controller.getState();
+    assert.deepEqual(state, {
+        phase: 'navigating',
+        isActive: true,
+        planId: plan.id,
+        segmentIndex: 0,
+        segmentCount: 3,
+        segmentMode: 'pedestrian',
+        hasTransfer: true,
+    });
+    state.segmentMode = 'bicycle';
+    assert.equal(controller.getState().segmentMode, 'pedestrian');
+    assert.deepEqual(observed.segment, { distance: 1, duration: 300 });
+    assert.equal(observed.state.isActive, true);
+
+    controller.reportMilestoneReached();
+    assert.equal(observed.type, 'pickup-reached');
+    assert.equal(observed.station.name, stationName);
+    assert.equal('segment' in observed, false);
+    await controller.confirmPickup();
+    const confirmed = events.find((event) => event.type === 'pickup-confirmed');
+    assert.equal(confirmed.station.name, stationName);
 });
 
 test('an omitted pickup walking leg still requires pickup confirmation at a selected origin station', async () => {
@@ -388,6 +438,8 @@ test('a confirmed segment accepts only its explicit recalculation generation', a
     });
     assert.equal(harness.events.at(-1).type, 'segment-route-recalculated');
     assert.equal(harness.events.at(-1).routeGeneration, oldGeneration + 1);
+    assert.equal(harness.events.at(-1).state.isActive, true);
+    assert.equal(harness.events.at(-1).state.segmentMode, 'bicycle');
     await emitArrival(harness, activeSegment);
     assert.equal(harness.controller.getState().phase, 'awaiting-dropoff-confirmation');
 });
@@ -401,11 +453,13 @@ test('stop during a pending segment activation invalidates its late result', asy
 
     const confirmation = harness.controller.confirmPickup();
     assert.equal(harness.controller.getState().phase, 'transitioning');
+    assert.equal(harness.controller.getState().isActive, true);
     harness.controller.stop();
     activationGate.resolve();
 
     assert.equal(await confirmation, false);
     assert.equal(harness.controller.getState().phase, 'stopped');
+    assert.equal(harness.controller.getState().isActive, false);
     assert.equal(harness.controller.getState().segmentIndex, 0);
     assert.equal(harness.progressListenerCount(), 0);
     assert.equal(harness.routeRecalculationListenerCount(), 0);
@@ -419,6 +473,7 @@ test('a failed segment activation keeps the old index and can be retried', async
 
     assert.equal(await harness.controller.confirmPickup(), false);
     assert.equal(harness.controller.getState().phase, 'transition-error');
+    assert.equal(harness.controller.getState().isActive, true);
     assert.equal(harness.controller.getState().segmentIndex, 0);
     assert.equal(harness.events.some((event) => event.type === 'pickup-confirmed'), true);
     assert.equal(harness.events.at(-1).type, 'transition-failed');
@@ -426,6 +481,7 @@ test('a failed segment activation keeps the old index and can be retried', async
     assert.equal(await harness.controller.retryTransition(), true);
     assert.equal(harness.controller.getState().segmentIndex, 1);
     assert.equal(harness.controller.getState().phase, 'navigating');
+    assert.equal(harness.controller.getState().isActive, true);
 });
 
 test('duplicate confirmations do not launch duplicate segment transitions', async () => {

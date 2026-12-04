@@ -91,8 +91,7 @@ function getMultimodalJourneyState() {
     return multimodalNavigationController?.getState() ?? null;
 }
 
-function isMultimodalJourneyInProgress() {
-    const state = getMultimodalJourneyState();
+function isMultimodalJourneyInProgress(state = getMultimodalJourneyState()) {
     if (
         routePreviewData?.type === 'multimodal' &&
         (multimodalJourneyPlan !== routePreviewData ||
@@ -101,16 +100,7 @@ function isMultimodalJourneyInProgress() {
         return false;
     }
 
-    const phase = state?.phase;
-
-    return [
-        'starting',
-        'navigating',
-        'awaiting-pickup-confirmation',
-        'awaiting-dropoff-confirmation',
-        'transitioning',
-        'transition-error',
-    ].includes(phase);
+    return state?.isActive ?? false;
 }
 
 function isNavigationFlowActive() {
@@ -410,8 +400,7 @@ function renderPlannerPreview(navigationActive = false, message = '') {
         controllerState?.planId === routePreviewData.id
             ? controllerState
             : null;
-    const journeyActive =
-        isMultimodal && isMultimodalJourneyInProgress();
+    const journeyActive = journeyState?.isActive ?? false;
     const journeyCompleted = journeyState?.phase === 'completed';
     const summary =
         (journeyActive || navigationActive) && activeNavigationRouteSummary
@@ -436,7 +425,7 @@ function renderPlannerPreview(navigationActive = false, message = '') {
             ? getMultimodalModeLabel(routePreviewData)
             : '🚶 À pied',
         navigationMode:
-            journeyState?.activeSegment?.mode ??
+            journeyState?.segmentMode ??
             routePreviewData.segments[0].mode ??
             'pedestrian',
         steps: isMultimodal ? getMultimodalPreviewSteps(routePreviewData) : [],
@@ -2627,13 +2616,13 @@ async function startDestinationChange(map, station, styleReady) {
 }
 
 function getStationPanelNavigationState(station) {
-    const isMultimodalNavigation = isMultimodalJourneyInProgress();
+    const journeyState = getMultimodalJourneyState();
+    const isMultimodalNavigation = isMultimodalJourneyInProgress(journeyState);
     const hasNavigationContext =
         isNavigationStarted() || isMultimodalNavigation;
     const isActiveNavigationPanel =
         isNavigationStarted() &&
         stationsMatch(station, activeNavigationStation);
-    const activeSegment = getMultimodalJourneyState()?.activeSegment;
 
     return {
         isActiveNavigationPanel,
@@ -2642,7 +2631,7 @@ function getStationPanelNavigationState(station) {
         canChangeDestination: !isMultimodalNavigation,
         navigationMode:
             navigationEngine.getNavigationMode() ??
-            activeSegment?.mode ??
+            journeyState?.segmentMode ??
             'pedestrian',
     };
 }

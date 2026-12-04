@@ -7,6 +7,15 @@ const DEFAULT_PROGRESS_THRESHOLDS = Object.freeze({
     maximumAccuracyMeters: 25,
 });
 
+const ACTIVE_PHASES = [
+    'starting',
+    'navigating',
+    'awaiting-pickup-confirmation',
+    'awaiting-dropoff-confirmation',
+    'transitioning',
+    'transition-error',
+];
+
 /**
  * Coordinates the business steps of one multimodal journey. GPS progression
  * and session resources remain owned by NavigationSession and the engine.
@@ -64,21 +73,16 @@ export class MultimodalNavigationController {
     }
 
     getState() {
-        const activeSegment = this.#plan?.segments[this.#segmentIndex] ?? null;
+        const segment = this.#plan?.segments[this.#segmentIndex];
 
         return {
             phase: this.#phase,
+            isActive: ACTIVE_PHASES.includes(this.#phase),
             planId: this.#plan?.id ?? null,
             segmentIndex: this.#segmentIndex,
             segmentCount: this.#plan?.segments.length ?? 0,
-            activeSegment: activeSegment ? cloneValue(activeSegment) : null,
-            awaitingConfirmation:
-                this.#phase === 'awaiting-pickup-confirmation' ||
-                this.#phase === 'awaiting-dropoff-confirmation',
-            transitionTargetIndex:
-                this.#pendingTransition?.kind === 'segment'
-                    ? this.#pendingTransition.segmentIndex
-                    : null,
+            segmentMode: segment?.mode ?? null,
+            hasTransfer: Boolean(segment?.transfer),
         };
     }
 
@@ -106,9 +110,7 @@ export class MultimodalNavigationController {
 
         if (this.#initialPickupPending) {
             this.#phase = 'awaiting-pickup-confirmation';
-            this.#emit('pickup-reached', {
-                ...this.#transferPayload('pickup', 'selected-origin'),
-            });
+            this.#emit('pickup-reached', this.#transferPayload('pickup', 'selected-origin'));
             return true;
         }
 
@@ -251,7 +253,7 @@ export class MultimodalNavigationController {
             this.#emit('segment-changed', {
                 previousSegmentIndex: null,
                 segmentIndex: this.#segmentIndex,
-                segment: cloneValue(segment),
+                segment: { distance: segment.distance, duration: segment.duration },
                 routeGeneration: this.#routeGeneration,
                 isRetry,
             });
@@ -325,7 +327,7 @@ export class MultimodalNavigationController {
                 transferType,
                 previousSegmentIndex,
                 segmentIndex: nextIndex,
-                segment: cloneValue(nextSegment),
+                segment: { distance: nextSegment.distance, duration: nextSegment.duration },
                 routeGeneration: this.#routeGeneration,
             });
             return true;
@@ -433,7 +435,7 @@ export class MultimodalNavigationController {
         this.#emit('segment-route-recalculated', {
             segmentIndex: this.#segmentIndex,
             mode: event.mode,
-            destination: cloneValue(event.destination),
+            destination: event.destination,
             previousRouteGeneration: event.previousRouteGeneration,
             routeGeneration: event.routeGeneration,
         });
@@ -447,17 +449,13 @@ export class MultimodalNavigationController {
 
         if (transfer?.type === 'pickup') {
             this.#phase = 'awaiting-pickup-confirmation';
-            this.#emit('pickup-reached', {
-                ...this.#transferPayload('pickup', source),
-            });
+            this.#emit('pickup-reached', this.#transferPayload('pickup', source));
             return;
         }
 
         if (transfer?.type === 'dropoff') {
             this.#phase = 'awaiting-dropoff-confirmation';
-            this.#emit('dropoff-reached', {
-                ...this.#transferPayload('dropoff', source),
-            });
+            this.#emit('dropoff-reached', this.#transferPayload('dropoff', source));
             return;
         }
 
@@ -478,7 +476,6 @@ export class MultimodalNavigationController {
         const payload = {
             planId: this.#plan.id ?? null,
             segmentIndex: this.#segmentIndex,
-            segment: cloneValue(segment),
             destination: cloneValue(this.#plan.destination ?? segment.destination),
             source,
         };
@@ -509,12 +506,11 @@ export class MultimodalNavigationController {
         return {
             planId: this.#plan.id ?? null,
             segmentIndex: this.#segmentIndex,
-            segment: cloneValue(segment),
             stationId:
                 transfer?.type === type
                     ? transfer.stationId
                     : stationKey(station),
-            station: station ? cloneValue(station) : null,
+            station: station ?? null,
             source,
         };
     }

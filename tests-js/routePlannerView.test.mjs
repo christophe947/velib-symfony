@@ -66,8 +66,9 @@ test('navigation multimodale demande une confirmation explicite à la prise', ()
         canStart: false,
         journey: {
             phase: 'awaiting-pickup-confirmation',
+            isActive: true,
             segmentIndex: 0,
-            activeSegment: { transfer: { type: 'pickup' } },
+            hasTransfer: true,
             status: 'Station de prise atteinte',
         },
         steps: [{ label: 'À pied vers la station' }, { label: 'À vélo' }],
@@ -87,8 +88,10 @@ test('navigation multimodale propose une arrivée manuelle puis une confirmation
         navigationActive: true,
         journey: {
             phase: 'navigating',
+            isActive: true,
             segmentIndex: 1,
-            activeSegment: { transfer: { type: 'dropoff' } },
+            segmentMode: 'bicycle',
+            hasTransfer: true,
         },
         steps: [{ label: 'À pied' }, { label: 'À vélo' }, { label: 'À pied' }],
     });
@@ -96,12 +99,13 @@ test('navigation multimodale propose une arrivée manuelle puis une confirmation
     assert.match(arrivalHtml, /data-multimodal-action="report-arrival"/);
     assert.match(arrivalHtml, /Je suis arrivé à la station/);
     assert.match(arrivalHtml, /aria-current="step"/);
+    assert.match(arrivalHtml, /data-route-mode="bicycle"/);
 
     const dropoffHtml = renderRoutePreview({
         distance: '4 km',
         duration: '12 min',
         navigationActive: true,
-        journey: { phase: 'awaiting-dropoff-confirmation' },
+        journey: { phase: 'awaiting-dropoff-confirmation', isActive: true },
     });
 
     assert.match(dropoffHtml, /data-multimodal-action="confirm-dropoff"/);
@@ -113,7 +117,7 @@ test('transition multimodale désactive la répétition, et une erreur offre une
         distance: '2 km',
         duration: '6 min',
         navigationActive: true,
-        journey: { phase: 'transitioning' },
+        journey: { phase: 'transitioning', isActive: true },
     });
     assert.match(transitioningHtml, /disabled aria-busy="true"/);
     assert.match(transitioningHtml, /Passage au tronçon suivant/);
@@ -122,7 +126,7 @@ test('transition multimodale désactive la répétition, et une erreur offre une
         distance: '2 km',
         duration: '6 min',
         navigationActive: true,
-        journey: { phase: 'transition-error', status: 'Échec' },
+        journey: { phase: 'transition-error', isActive: true, status: 'Échec' },
     });
     assert.match(failedHtml, /data-multimodal-action="retry-transition"/);
     assert.match(failedHtml, /Échec/);
@@ -133,7 +137,7 @@ test('arrivée finale affiche un état terminé sans bouton de démarrage', () =
         distance: '5 km',
         duration: '20 min',
         canStart: false,
-        journey: { phase: 'completed', status: 'Destination atteinte.' },
+        journey: { phase: 'completed', isActive: false, status: 'Destination atteinte.' },
     });
 
     assert.match(html, /Destination atteinte/);

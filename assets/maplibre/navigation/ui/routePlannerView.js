@@ -28,14 +28,7 @@ export function renderRoutePreview({
     journey = null,
     navigationMode = 'pedestrian',
 }) {
-    const journeyActive = journey && [
-        'starting',
-        'navigating',
-        'awaiting-pickup-confirmation',
-        'awaiting-dropoff-confirmation',
-        'transitioning',
-        'transition-error',
-    ].includes(journey.phase);
+    const journeyActive = journey?.isActive;
     const journeyCompleted = journey?.phase === 'completed';
     const journeyAction = journeyActive
         ? journey.phase === 'awaiting-pickup-confirmation'
@@ -46,14 +39,14 @@ export function renderRoutePreview({
                 ? '<button type="button" class="route-preview-journey-action" disabled aria-busy="true">Passage au tronçon suivant…</button>'
                 : journey.phase === 'transition-error'
                   ? '<button type="button" class="route-preview-journey-action" data-multimodal-action="retry-transition">Réessayer le changement de tronçon</button>'
-                  : journey.phase === 'navigating' && journey.activeSegment?.transfer
+                  : journey.phase === 'navigating' && journey.hasTransfer
                     ? '<button type="button" class="route-preview-journey-action" data-multimodal-action="report-arrival">Je suis arrivé à la station</button>'
                     : ''
         : '';
     const actions = journeyActive
         ? `
             <div class="route-preview-actions station-panel-navigation-controls">
-                <button type="button" class="route-preview-start station-panel-join" data-route-mode="${journey.activeSegment?.mode ?? navigationMode}" disabled>
+                <button type="button" class="route-preview-start station-panel-join" data-route-mode="${journey.segmentMode ?? navigationMode}" disabled>
                     Navigation en cours
                 </button>
                 <button
