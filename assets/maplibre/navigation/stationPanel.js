@@ -69,7 +69,6 @@ let displayedStation = null;
 let activeNavigationStation = null;
 let activeNavigationRouteSummary = null;
 let routeSummaryData = null;
-let destinationChangeRequestId = 0;
 let pendingDestinationChange = null;
 let destinationChangeError = null;
 
@@ -2334,7 +2333,6 @@ function stopNavigation(
 
     // Invalide les opérations asynchrones de la session.
     navigationSessionId++;
-    destinationChangeRequestId++;
     pendingDestinationChange?.abortController.abort();
     pendingDestinationChange = null;
     destinationChangeError = null;
@@ -2448,7 +2446,6 @@ function stopNavigation(
 function isCurrentDestinationChange(request) {
     return (
         pendingDestinationChange === request &&
-        request.id === destinationChangeRequestId &&
         request.sessionId === navigationSessionId &&
         isNavigationStarted()
     );
@@ -2464,7 +2461,6 @@ async function startDestinationChange(map, station, styleReady) {
     }
 
     const request = {
-        id: ++destinationChangeRequestId,
         sessionId: navigationSessionId,
         engineRequestId: null,
         abortController: new AbortController(),
@@ -2525,10 +2521,6 @@ async function startDestinationChange(map, station, styleReady) {
             return;
         }
 
-        if (!isCurrentDestinationChange(request)) {
-            return;
-        }
-
         const routeMode = navigationEngine.getNavigationMode();
 
         if (!routeMode) {
@@ -2550,7 +2542,9 @@ async function startDestinationChange(map, station, styleReady) {
 
         request.engineRequestId = engineRequestId;
 
-        const segment = await getRoute(userPosition, station, routeMode);
+        const segment = await getRoute(userPosition, station, routeMode, {
+            signal: request.abortController.signal,
+        });
 
         if (!isCurrentDestinationChange(request)) {
             return;
@@ -2735,7 +2729,6 @@ async function updateStationPanel(
         pendingChange &&
         !stationsMatch(station, pendingChange.station)
     ) {
-        destinationChangeRequestId++;
         pendingDestinationChange = null;
         pendingChange.abortController.abort();
 
