@@ -24,7 +24,6 @@ import {
     recenterOnNextNavigationFix,
     requestNavigation3DView,
     clearNavigationMap,
-    ensure2DView,
     presentRoute,
     startBackgroundUserTracking,
     stopBackgroundUserTracking,
@@ -800,18 +799,9 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
         previewSessionId === navigationSessionId &&
         !isNavigationFlowActive();
 
-    let routeStep = 'camera';
+    let routeStep = 'gps';
 
     try {
-        await ensure2DView();
-
-        if (!isCurrent()) {
-            return;
-        }
-
-        setUserFollowing(false);
-
-        routeStep = 'gps';
         const userPosition = await requestUserPosition();
 
         if (!isCurrent()) {
@@ -914,9 +904,6 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
             if (routeStep === 'presentation' || routeStep === 'style') {
                 routeMessage.textContent =
                     '🗺️ La carte n’a pas pu afficher l’itinéraire. Réessaie.';
-            } else if (routeStep === 'camera') {
-                routeMessage.textContent =
-                    '🗺️ La vue de la carte n’a pas pu être préparée. Réessaie.';
             } else if (routeStep === 'routing') {
                 routeMessage.textContent =
                     '🧭 L’itinéraire n’a pas pu être calculé. Réessaie.';
