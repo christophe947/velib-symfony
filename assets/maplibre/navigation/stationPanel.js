@@ -67,6 +67,7 @@ let isPlannerRouteOutdated = false;
 
 let navigationSessionId = 0;
 let stationPanelRenderId = 0;
+let finishJoinCalculation = null;
 let displayedStation = null;
 let activeNavigationStation = null;
 let activeNavigationRouteSummary = null;
@@ -750,8 +751,7 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
     }
 
     const mode = activeButton.dataset.routeMode;
-    const renderId = stationPanelRenderId;
-    const previewRenderId = renderId;
+    const previewRenderId = stationPanelRenderId;
     const previewSessionId = ++navigationSessionId;
 
     joinModeButtons.forEach((button) => {
@@ -775,16 +775,37 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
         routeMessage.textContent = '';
     }
 
+    const finish = () => {
+        if (finishJoinCalculation !== finish) {
+            return;
+        }
+
+        finishJoinCalculation = null;
+        joinModeButtons.forEach((button) => {
+            button.disabled = false;
+            button.removeAttribute('aria-busy');
+        });
+        activeButton.innerHTML = originalButtonContent;
+        if (joinStartButton) {
+            joinStartButton.disabled = false;
+        }
+        if (joinChangeModeButton) {
+            joinChangeModeButton.disabled = false;
+        }
+    };
+    finishJoinCalculation = finish;
+    const isCurrent = () =>
+        finishJoinCalculation === finish &&
+        previewRenderId === stationPanelRenderId &&
+        previewSessionId === navigationSessionId &&
+        !isNavigationFlowActive();
+
     let routeStep = 'camera';
 
     try {
         await ensure2DView();
 
-        if (
-            previewRenderId !== stationPanelRenderId ||
-            previewSessionId !== navigationSessionId ||
-                isNavigationFlowActive()
-        ) {
+        if (!isCurrent()) {
             return;
         }
 
@@ -793,11 +814,7 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
         routeStep = 'gps';
         const userPosition = await requestUserPosition();
 
-        if (
-            previewRenderId !== stationPanelRenderId ||
-            previewSessionId !== navigationSessionId ||
-                isNavigationFlowActive()
-        ) {
+        if (!isCurrent()) {
             return;
         }
 
@@ -807,11 +824,7 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
         routeStep = 'routing';
         const route = await getRoute(userPosition, station, mode);
 
-        if (
-            previewRenderId !== stationPanelRenderId ||
-            previewSessionId !== navigationSessionId ||
-            isNavigationFlowActive()
-        ) {
+        if (!isCurrent()) {
             return;
         }
 
@@ -821,24 +834,17 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
         routeStep = 'style';
         await styleReady;
 
-        if (
-            previewRenderId !== stationPanelRenderId ||
-            previewSessionId !== navigationSessionId ||
-            isNavigationStarted()
-        ) {
+        if (!isCurrent()) {
             return;
         }
 
         routeStep = 'presentation';
         const wasPresented = await presentRoute(map, route, {
             layer: 'walking',
-            isCurrent: () =>
-                previewRenderId === stationPanelRenderId &&
-                previewSessionId === navigationSessionId &&
-                !isNavigationFlowActive(),
+            isCurrent,
         });
 
-        if (!wasPresented) {
+        if (!wasPresented || !isCurrent()) {
             return;
         }
 
@@ -880,11 +886,7 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
     } catch (error) {
         console.error('Impossible de calculer l’itinéraire :', error);
 
-        if (
-            previewRenderId !== stationPanelRenderId ||
-            previewSessionId !== navigationSessionId ||
-            isNavigationFlowActive()
-        ) {
+        if (!isCurrent()) {
             return;
         }
 
@@ -942,17 +944,7 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
             }
         }
     } finally {
-        joinModeButtons.forEach((button) => {
-            button.disabled = false;
-            button.removeAttribute('aria-busy');
-        });
-        activeButton.innerHTML = originalButtonContent;
-        if (joinStartButton) {
-            joinStartButton.disabled = false;
-        }
-        if (joinChangeModeButton) {
-            joinChangeModeButton.disabled = false;
-        }
+        finish();
     }
 }
 
@@ -1605,6 +1597,8 @@ function showRoutePlanner(movePane, map) {
     if (!element || !plannerElement || !routePreviewElement) {
         return;
     }
+
+    finishJoinCalculation?.();
 
     if (isPlannerNavigationActive()) {
         if (!isRoutePlannerOpen) {
