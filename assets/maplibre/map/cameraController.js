@@ -6,6 +6,7 @@ export function createCameraController(
         onCompassControlSuspended = () => {},
         onNavigationPositionFrame = () => {},
         shouldUseGpsHeading = () => true,
+        bicycleDiagnostics,
     } = {},
 ) {
     let is3D = false;
@@ -44,11 +45,14 @@ export function createCameraController(
     const MAX_NAVIGATION_POSITION_AGE_MS = 10_000;
     const THREE_D_PITCH_THRESHOLD = 30;
 
+    bicycleDiagnostics?.setCameraAsset(import.meta.url);
+
     function syncViewModeWithCamera() {
         const pitchIndicates3D = map.getPitch() >= THREE_D_PITCH_THRESHOLD;
 
         if (pitchIndicates3D !== is3D) {
             is3D = pitchIndicates3D;
+            bicycleDiagnostics?.setCameraState(is3D, isFollowingUser);
             onViewModeChange(is3D);
         }
     }
@@ -151,6 +155,7 @@ export function createCameraController(
             cancelNavigationCameraFrames();
             onCompassControlSuspended();
             is3D = nextIs3D;
+            bicycleDiagnostics?.setCameraState(is3D, isFollowingUser);
             onViewModeChange(is3D);
 
             try {
@@ -206,6 +211,7 @@ export function createCameraController(
 
     function setFollowing(enabled) {
         isFollowingUser = enabled;
+        bicycleDiagnostics?.setCameraState(is3D, isFollowingUser);
 
         if (!enabled) {
             isInitialRecenterPending = false;
@@ -323,6 +329,9 @@ export function createCameraController(
         lastNavigationVisualGpsTimestamp = timestamp;
         lastGpsPosition = gpsPosition;
         updateGpsNavigationHeading(gpsPosition);
+        if (bicycleDiagnostics?.collecting) {
+            bicycleDiagnostics.recordVisualFix(gpsPosition, displayedPosition);
+        }
 
         if (isInitialRecenterPending && canFollowNavigationPosition()) {
             recenter(gpsPosition, displayedPosition);
@@ -374,6 +383,12 @@ export function createCameraController(
             navigationVisualTargetPosition = null;
             navigationVisualStartTime = null;
             onNavigationPositionFrame(navigationVisualPosition);
+        } else if (bicycleDiagnostics?.collecting) {
+            bicycleDiagnostics.recordInterpolation(
+                navigationVisualStartTime,
+                navigationVisualDuration,
+                gpsPosition.speed,
+            );
         }
 
         requestNavigationCameraFrame();
@@ -411,6 +426,7 @@ export function createCameraController(
         onNavigationPositionFrame(navigationVisualPosition);
 
         if (progress >= 1) {
+            if (bicycleDiagnostics?.collecting) bicycleDiagnostics.endInterpolation(timestamp);
             navigationVisualStartPosition = null;
             navigationVisualTargetPosition = null;
             navigationVisualStartTime = null;
@@ -443,6 +459,9 @@ export function createCameraController(
             const isInterpolatingBicyclePosition =
                 navigationMode === 'bicycle' &&
                 isNavigationVisualPositionAnimating();
+            if (isInterpolatingBicyclePosition && bicycleDiagnostics?.collecting) {
+                bicycleDiagnostics.recordRaf(timestamp, lastNavigationCameraFrameTime);
+            }
             const visualPosition = updateVisualPositionForFrame(timestamp);
 
             const elapsed =
@@ -486,6 +505,7 @@ export function createCameraController(
                                   360) %
                               360;
 
+                    bicycleDiagnostics?.countCameraMove();
                     map.jumpTo(
                         {
                             center: visualPosition
@@ -498,6 +518,9 @@ export function createCameraController(
                         },
                         { navigationCamera: true },
                     );
+                }
+                if (is3D && bicycleDiagnostics?.collecting) {
+                    bicycleDiagnostics.recordAngle(map.getBearing());
                 }
             }
 
@@ -658,6 +681,7 @@ export function createCameraController(
         }
 
         isInitialRecenterPending = false;
+        bicycleDiagnostics?.resetInterpolation();
         lastGpsPosition = position;
         if (!shouldUseGpsHeading()) {
             const age = Date.now() - position.timestamp;

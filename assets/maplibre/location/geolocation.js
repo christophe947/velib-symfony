@@ -2,7 +2,7 @@ import * as maplibregl from '/maplibre-assets/maplibre-gl.mjs';
 
 const userMarkers = new WeakMap();
 
-export function showUserMarker(map, position) {
+export function showUserMarker(map, position, bicycleDiagnostics) {
     let userMarkerState = userMarkers.get(map);
 
     if (!userMarkerState) {
@@ -35,12 +35,14 @@ export function showUserMarker(map, position) {
         );
 
         userMarkerState.element = element;
-        userMarkerState.marker = new maplibregl.Marker({
+        const marker = new maplibregl.Marker({
             element,
             anchor: 'center',
             rotationAlignment: 'map',
             pitchAlignment: 'viewport',
-        })
+        });
+        bicycleDiagnostics?.countMarkerMove();
+        userMarkerState.marker = marker
             .setLngLat([position.longitude, position.latitude])
             .setPopup(
                 new maplibregl.Popup({ offset: 25 }).setText('Votre position'),
@@ -49,10 +51,11 @@ export function showUserMarker(map, position) {
         return;
     }
 
+    bicycleDiagnostics?.countMarkerMove();
     userMarkerState.marker.setLngLat([position.longitude, position.latitude]);
 }
 
-export function setUserMarkerNavigationMode(map, mode) {
+export function setUserMarkerNavigationMode(map, mode, bicycleDiagnostics) {
     if (!map) {
         return;
     }
@@ -88,11 +91,14 @@ export function setUserMarkerNavigationMode(map, mode) {
             userMarkerState.element.classList.remove('has-compass-heading');
         }
 
-        userMarkerState.marker?.setRotation(0);
+        if (userMarkerState.marker) {
+            bicycleDiagnostics?.countMarkerRotation();
+            userMarkerState.marker.setRotation(0);
+        }
     }
 }
 
-export function showUserMarkerDirection(map, heading) {
+export function showUserMarkerDirection(map, heading, bicycleDiagnostics) {
     const userMarkerState = userMarkers.get(map);
 
     if (
@@ -106,7 +112,9 @@ export function showUserMarkerDirection(map, heading) {
     }
 
     // rotationAlignment: 'map' already accounts for map bearing.
-    userMarkerState.marker.setRotation(((heading % 360) + 360) % 360);
+    const rotation = ((heading % 360) + 360) % 360;
+    bicycleDiagnostics?.countMarkerRotation(rotation);
+    userMarkerState.marker.setRotation(rotation);
 }
 
 export function showUserMarkerCompass(map, heading, timestamp) {

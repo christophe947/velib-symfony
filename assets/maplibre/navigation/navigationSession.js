@@ -8,6 +8,7 @@ export class NavigationSession {
     #mapEffects;
     #compass;
     #wakeLock;
+    #bicycleDiagnostics;
     #positionWatchId = null;
     #isWatchingPosition = false;
     #lastKnownPosition = null;
@@ -20,7 +21,9 @@ export class NavigationSession {
     #isActive = false;
     #compassExpected = false;
 
-    constructor({ navigationEngine, gps, mapEffects, compass, wakeLock }) {
+    constructor({
+        navigationEngine, gps, mapEffects, compass, wakeLock, bicycleDiagnostics,
+    }) {
         if (
             !navigationEngine ||
             typeof gps?.requestPosition !== 'function' ||
@@ -59,6 +62,7 @@ export class NavigationSession {
         this.#mapEffects = mapEffects;
         this.#compass = compass;
         this.#wakeLock = wakeLock;
+        this.#bicycleDiagnostics = bicycleDiagnostics;
     }
 
     isActive() {
@@ -215,6 +219,7 @@ export class NavigationSession {
                 'pedestrian';
             onActivating?.(navigationMode);
             this.#isActive = true;
+            this.#bicycleDiagnostics?.setMode(navigationMode);
             const isSessionCurrent = () =>
                 this.#isActive &&
                 generation === this.#sessionGeneration &&
@@ -406,6 +411,7 @@ export class NavigationSession {
         this.#compassExpected = segment.mode !== 'bicycle';
 
         if (previousMode !== segment.mode) {
+            this.#bicycleDiagnostics?.setMode(segment.mode);
             if (segment.mode === 'bicycle') {
                 this.#compass.stop();
                 this.#stopCompassAfterPendingActivation(sessionGeneration);
@@ -435,6 +441,7 @@ export class NavigationSession {
         this.#segmentTransitionGeneration++;
         this.#compassActivationPromise = null;
         this.#isActive = false;
+        this.#bicycleDiagnostics?.finish();
         this.#compassExpected = false;
         this.#finishReliablePositionWaiters(null);
         this.#finishPositionRequests();
@@ -597,6 +604,7 @@ export class NavigationSession {
                         return;
                     }
 
+                    this.#bicycleDiagnostics?.recordGps(position?.timestamp);
                     const previousReliableTimestamp =
                         this.#lastReliablePosition?.timestamp;
                     this.rememberPosition(position);

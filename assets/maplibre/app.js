@@ -1,5 +1,6 @@
 import { createMap } from 'maplibre/map';
 import { initStationPanel } from './navigation/stationPanel.js';
+import { initBicycleDiagnostics } from './navigation/bicycleDiagnostics.js';
 import { MultimodalRoutePlanner } from './navigation/multimodalRoutePlanner.js';
 import { getRoute } from './navigation/routing.js';
 import { initSearch } from './search/search.js';
@@ -36,7 +37,11 @@ const multimodalRoutePlanner = new MultimodalRoutePlanner({
     isStationEligibleForPickup,
     isStationEligibleForDropoff,
 });
-const { map, styleReady, updateStationData } = createMap();
+const bicycleDiagnostics = initBicycleDiagnostics(
+    window.location.search,
+    document,
+);
+const { map, styleReady, updateStationData } = createMap({ bicycleDiagnostics });
 
 function updateStationDataStatus(snapshot) {
     const status = document.getElementById('station-data-status');
@@ -83,6 +88,7 @@ styleReady.catch((error) => {
 
 const stationPanel = initStationPanel(map, styleReady, {
     multimodalRoutePlanner,
+    bicycleDiagnostics,
 });
 
 const searchReady = initSearch(map).catch((error) => {

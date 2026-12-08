@@ -10,8 +10,6 @@ export function createNavigationEngine(effects) {
         updateNavigationPosition,
         updateWalkingRoute,
         updateRouteSummary,
-        // Observateur synchrone appelé après l'acceptation d'une progression.
-        onProgress,
     } = effects;
     const progressListeners = new Set();
     const routeRecalculationListeners = new Set();
@@ -580,6 +578,8 @@ export function createNavigationEngine(effects) {
             updateNavigationPosition(position, displayedPosition);
         }
 
+        // Le diagnostic peut exposer l'observateur uniquement sur un tronçon vélo.
+        const onProgress = effects.onProgress;
         if (
             typeof onProgress === 'function' ||
             progressListeners.size > 0

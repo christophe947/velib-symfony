@@ -1189,7 +1189,7 @@ async function startNavigationSession(
 export function initStationPanel(
     map,
     styleReady,
-    { multimodalRoutePlanner } = {},
+    { multimodalRoutePlanner, bicycleDiagnostics } = {},
 ) {
     element = document.querySelector('#station-content');
     paneElement = document.querySelector('#maplibre-station-panel');
@@ -1210,11 +1210,15 @@ export function initStationPanel(
         updateNavigationPosition: (gpsPosition, displayedPosition) =>
             updateNavigationPosition(map, gpsPosition, displayedPosition),
         updateWalkingRoute: (coordinates, mode) =>
-            updateWalkingRoute(map, coordinates, mode),
+            updateWalkingRoute(map, coordinates, mode, bicycleDiagnostics),
         updateRouteSummary,
+        get onProgress() {
+            return bicycleDiagnostics?.collecting ? bicycleDiagnostics.recordProgress : undefined;
+        },
     });
     navigationSession = new NavigationSession({
         navigationEngine,
+        bicycleDiagnostics,
         gps: {
             requestPosition: requestUserPosition,
             startWatchingPosition,
@@ -1229,16 +1233,16 @@ export function initStationPanel(
             showNavigationDestination: (destination) =>
                 showNavigationDestinationMarker(map, destination),
             setActiveNavigationSegment: (segmentIndex) =>
-                setActiveNavigationRouteSegment(map, segmentIndex),
+                setActiveNavigationRouteSegment(map, segmentIndex, bicycleDiagnostics),
             setUserFollowing,
             showUserPosition: (position) => showUserMarker(map, position),
             drawNavigationRoute: (route) => {
                 const segment = route.segments[0];
 
                 if (route.type === 'multimodal') {
-                    drawNavigationRouteSegments(map, route.segments, 0);
+                    drawNavigationRouteSegments(map, route.segments, 0, bicycleDiagnostics);
                 } else {
-                    drawWalkingRoute(map, segment.geometry, segment.mode);
+                    drawWalkingRoute(map, segment.geometry, segment.mode, bicycleDiagnostics);
                 }
                 showNavigationDestinationMarker(map, segment.destination);
             },

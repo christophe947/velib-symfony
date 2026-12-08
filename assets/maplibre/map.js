@@ -50,6 +50,7 @@ export {
 };
 
 let isNavigationActive = false;
+let bicycleDiagnostics;
 
 let viewModeControl = null;
 
@@ -107,10 +108,11 @@ function getCameraController() {
 }
 
 export function showUserMarker(map, position) {
-    updateUserMarker(map, position);
+    updateUserMarker(map, position, bicycleDiagnostics);
     showUserMarkerDirection(
         map,
         getCameraController()?.getNavigationOrientationHeading(),
+        bicycleDiagnostics,
     );
 }
 
@@ -242,7 +244,8 @@ class RecenterControl {
     }
 }
 
-export function createMap() {
+export function createMap({ bicycleDiagnostics: diagnostics } = {}) {
+    bicycleDiagnostics = diagnostics;
     const map = new maplibregl.Map({
         container: 'maplibre-map',
         style: STYLE_URL,
@@ -309,6 +312,7 @@ export function createMap() {
     styleReady.catch(() => {});
 
     const cameraController = createCameraController(map, {
+        bicycleDiagnostics,
         onViewModeChange: (is3D) => {
             viewModeControl?.updateMode(is3D);
         },
@@ -399,17 +403,18 @@ export function setNavigationActive(
     const cameraController = getCameraController();
 
     if (enabled) {
-        setUserMarkerNavigationMode(map, mode);
+        setUserMarkerNavigationMode(map, mode, bicycleDiagnostics);
         cameraController?.beginNavigationPositionTracking(initialPosition, mode);
 
         if (mode === 'bicycle') {
             showUserMarkerDirection(
                 map,
                 cameraController?.getNavigationOrientationHeading(),
+                bicycleDiagnostics,
             );
         }
     } else {
-        setUserMarkerNavigationMode(map, null);
+        setUserMarkerNavigationMode(map, null, bicycleDiagnostics);
         cameraController?.clearNavigationVisualPosition();
     }
 }
@@ -420,10 +425,10 @@ export function setNavigationTravelMode(map, mode, position = null) {
     }
 
     const heading = getCameraController()?.setNavigationMode(mode, position);
-    setUserMarkerNavigationMode(map, mode);
+    setUserMarkerNavigationMode(map, mode, bicycleDiagnostics);
 
     if (mode === 'bicycle') {
-        showUserMarkerDirection(map, heading);
+        showUserMarkerDirection(map, heading, bicycleDiagnostics);
     } else {
         hideUserMarkerCompass(map);
     }
@@ -500,7 +505,7 @@ export function clearNavigationMap(map) {
     cameraController?.setFollowing(false);
     isNavigationActive = false;
     cameraController?.clearPendingPosition();
-    setUserMarkerNavigationMode(map, null);
+    setUserMarkerNavigationMode(map, null, bicycleDiagnostics);
 
     // Supprime le tracé et le marqueur de destination.
     clearRouteLayer(map);

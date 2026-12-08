@@ -487,7 +487,7 @@ test('multimodal arrival detection resumes on the real engine after successful r
     assert.equal(controller.getState().phase, 'completed');
 });
 
-test('confirms pickup before the first GPS fix and then orients bicycle navigation', async (t) => {
+test('confirms pickup before the first GPS fix, orients bicycle navigation and counts its effects', async (t) => {
     // Load the real map and marker wiring with a browser and MapLibre double.
     await Promise.all(['map', 'location', 'search', 'shared'].map((directory) =>
         cp(new URL(directory, sourceRoot), join(moduleDirectory, directory), { recursive: true }),
@@ -505,18 +505,35 @@ test('confirms pickup before the first GPS fix and then orients bicycle navigati
             'const maplibregl = globalThis.__navigationMaplibre;',
         ));
     }));
-    await Promise.all(['geography/zones.js', 'navigation/compass.js', 'navigation/navigationSession.js'].map((path) =>
+    await Promise.all([
+        'geography/zones.js', 'navigation/compass.js',
+        'navigation/navigationSession.js', 'navigation/bicycleDiagnostics.js',
+    ].map((path) =>
         cp(new URL(path, sourceRoot), join(moduleDirectory, path)),
     ));
 
     const markers = [];
     const frames = new Map();
+    const calls = { setLngLat: 0, setRotation: 0, jumpTo: 0, setData: 0 };
     let frameId = 0;
     class MapDouble extends EventEmitter {
         bearing = 0;
+        sources = new Map();
+        layers = new Map();
         addControl(control) { control.onAdd(this); }
-        addSource() {}
-        addLayer() {}
+        addSource(id, { data }) {
+            this.sources.set(id, {
+                data,
+                setData(data) {
+                    if (id === 'walking-route') calls.setData++;
+                    this.data = data;
+                    return Promise.resolve();
+                },
+            });
+        }
+        getSource(id) { return this.sources.get(id); }
+        addLayer(layer) { this.layers.set(layer.id, layer); }
+        getLayer(id) { return this.layers.get(id); }
         moveLayer() {}
         setPaintProperty() {}
         setLayoutProperty() {}
@@ -527,7 +544,7 @@ test('confirms pickup before the first GPS fix and then orients bicycle navigati
         getPitch() { return 55; }
         getCenter() { return { lng: 0, lat: 0, distanceTo: () => 0 }; }
         getBearing() { return this.bearing; }
-        jumpTo({ bearing }) { this.bearing = bearing; }
+        jumpTo({ bearing }) { calls.jumpTo++; this.bearing = bearing; }
     }
 
     const browser = {
@@ -569,10 +586,10 @@ test('confirms pickup before the first GPS fix and then orients bicycle navigati
                     this.rotation = 0;
                     markers.push(this);
                 }
-                setLngLat(coordinates) { this.coordinates = coordinates; return this; }
+                setLngLat(coordinates) { calls.setLngLat++; this.coordinates = coordinates; return this; }
                 setPopup() { return this; }
                 addTo() { return this; }
-                setRotation(rotation) { this.rotation = rotation; return this; }
+                setRotation(rotation) { calls.setRotation++; this.rotation = rotation; return this; }
             },
             Popup: class {
                 setText() { return this; }
@@ -591,28 +608,43 @@ test('confirms pickup before the first GPS fix and then orients bicycle navigati
     const { NavigationSession } = await import(
         pathToFileURL(join(moduleDirectory, 'navigation/navigationSession.js')).href
     );
-    const { map, styleReady } = mapModule.createMap();
+    const { createBicycleDiagnostics } = await import(
+        pathToFileURL(join(moduleDirectory, 'navigation/bicycleDiagnostics.js')).href
+    );
+    const reports = [];
+    const bicycleDiagnostics = createBicycleDiagnostics({
+        onReport: (report) => reports.push(report),
+    });
+    const { map, styleReady } = mapModule.createMap({ bicycleDiagnostics });
     map.emit('style.load');
     await styleReady;
     map.emit('pitch');
 
     const engine = createNavigationEngine({
         updateNavigationPosition: (...positions) => mapModule.updateNavigationPosition(map, ...positions),
-        updateWalkingRoute() {},
+        updateWalkingRoute: (geometry, mode) =>
+            mapModule.updateWalkingRoute(map, geometry, mode, bicycleDiagnostics),
         updateRouteSummary() {},
+        get onProgress() {
+            return bicycleDiagnostics.collecting ? bicycleDiagnostics.recordProgress : undefined;
+        },
     });
     let onFix;
     let watchStarts = 0;
     let oneShotRequests = 0;
     const session = new NavigationSession({
         navigationEngine: engine,
+        bicycleDiagnostics,
         gps: {
             requestPosition() { oneShotRequests++; throw new Error('Unexpected one-shot GPS request'); },
             startWatchingPosition(callback) { watchStarts++; onFix = callback; return 1; },
             clearWatch() {},
         },
         mapEffects: {
-            drawNavigationRoute() {},
+            drawNavigationRoute: (route) =>
+                mapModule.drawNavigationRouteSegments(map, route.segments, 0, bicycleDiagnostics),
+            setActiveNavigationSegment: (index) =>
+                mapModule.setActiveNavigationRouteSegment(map, index, bicycleDiagnostics),
             clearPlannerRoutePreview() {},
             clearNavigation: () => mapModule.setNavigationActive(false, null, null, map),
             showUserPosition: (position) => mapModule.showUserMarker(map, position),
@@ -653,24 +685,29 @@ test('confirms pickup before the first GPS fix and then orients bicycle navigati
     }), true);
     assert.equal(engine.getNavigationMode(), 'pedestrian');
     assert.equal(session.getLastKnownPosition(), null);
+    assert.equal(bicycleDiagnostics.collecting, false);
     assert.equal(journey.reportMilestoneReached(), true);
     assert.equal(journey.getState().phase, 'awaiting-pickup-confirmation');
     assert.equal(await journey.confirmPickup(), true);
     assert.equal(journey.getState().phase, 'navigating');
     assert.equal(journey.getState().segmentIndex, 1);
     assert.equal(engine.getNavigationMode(), 'bicycle');
+    assert.equal(bicycleDiagnostics.collecting, true);
     assert.equal(map.getBearing(), 0);
     assert.equal(markers.length, 0);
     assert.equal(watchStarts, 1);
     assert.equal(oneShotRequests, 0);
 
-    const firstFix = { ...gpsPosition(0.0012), speed: 5, heading: 90 };
+    const bicycleStartCalls = { ...calls };
+    const firstFix = { ...gpsPosition(0.0012, Date.now() - 1500), speed: 5, heading: 90 };
     onFix(firstFix);
     assert.equal(markers.length, 1);
     const [marker] = markers;
     assert.equal(marker.element.classList.contains('is-bicycle-navigation'), true);
     assert.deepEqual(marker.coordinates, [firstFix.longitude, firstFix.latitude]);
     assert.ok(marker.rotation > 0 && marker.rotation <= firstFix.heading);
+    onFix(firstFix);
+    onFix({ ...firstFix, longitude: 0.00122, timestamp: firstFix.timestamp + 1000 });
     let timestamp = performance.now();
     for (let frame = 0; frame < 60 && frames.size; frame++) {
         const pending = [...frames.values()];
@@ -679,5 +716,26 @@ test('confirms pickup before the first GPS fix and then orients bicycle navigati
         pending.forEach((callback) => callback(timestamp));
     }
     assert.ok(Math.abs(map.getBearing() - marker.rotation) <= 0.5);
-    assert.equal(journey.stop(), true);
+    assert.equal(reports.length, 0);
+    assert.ok(calls.setLngLat > 1);
+    assert.ok(calls.setRotation > 1);
+    assert.ok(calls.jumpTo > 0);
+    let measuredCalls;
+    engine.subscribeToProgress(() => {
+        measuredCalls = Object.entries(calls).map(
+            ([api, count]) => `${api} ${count - bicycleStartCalls[api]}`,
+        ).join(' · ');
+        journey.stop();
+    });
+    // L'observateur métier arrête la session dans le callback du fix.
+    // Le fix qui l'a déclenché doit déjà compter dans le bilan.
+    const thirdFix = { ...firstFix, longitude: 0.00124, timestamp: firstFix.timestamp + 1400 };
+    onFix(thirdFix);
+    assert.equal(bicycleDiagnostics.collecting, false);
+    assert.match(reports[0], /affichage accepté : 4 \/ 3 \/ 3/);
+    assert.match(measuredCalls, /setData 3$/);
+    assert.ok(reports[0].includes(measuredCalls));
+    assert.match(reports[0], /Intervalles RAF en interpolation : \d+ · moy\./);
+    onFix(gpsPosition(0.0013));
+    assert.equal(reports.length, 1);
 });

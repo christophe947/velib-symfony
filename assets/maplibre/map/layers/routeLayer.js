@@ -64,10 +64,11 @@ function createRouteFeature(
     };
 }
 
-function setRouteData(map, layerId, data, isPreview) {
+function setRouteData(map, layerId, data, isPreview, bicycleDiagnostics) {
     const source = map.getSource(layerId);
 
     if (source) {
+        bicycleDiagnostics?.countRouteUpdate();
         source.setData(data);
     } else {
         map.addSource(layerId, {
@@ -97,7 +98,7 @@ function setRouteData(map, layerId, data, isPreview) {
     }
 }
 
-export function drawWalkingRoute(map, coordinates, mode = 'pedestrian') {
+export function drawWalkingRoute(map, coordinates, mode = 'pedestrian', bicycleDiagnostics) {
     activeNavigationRouteFeatures = null;
     activeNavigationSegmentIndex = 0;
     setRouteData(
@@ -105,11 +106,12 @@ export function drawWalkingRoute(map, coordinates, mode = 'pedestrian') {
         ROUTE_ID,
         createRouteFeature(coordinates, mode, 0, true),
         false,
+        bicycleDiagnostics,
     );
     setRouteVisibility(map, 'walking');
 }
 
-export function updateWalkingRoute(map, coordinates, mode = 'pedestrian') {
+export function updateWalkingRoute(map, coordinates, mode = 'pedestrian', bicycleDiagnostics) {
     const source = map.getSource(ROUTE_ID);
 
     if (
@@ -142,6 +144,7 @@ export function updateWalkingRoute(map, coordinates, mode = 'pedestrian') {
                       }
                     : feature,
         );
+        bicycleDiagnostics?.countRouteUpdate();
         source.setData({
             type: 'FeatureCollection',
             features: updatedFeatures,
@@ -150,6 +153,7 @@ export function updateWalkingRoute(map, coordinates, mode = 'pedestrian') {
         return true;
     }
 
+    bicycleDiagnostics?.countRouteUpdate();
     source.setData({
         type: 'Feature',
         geometry: {
@@ -167,6 +171,7 @@ export function drawNavigationRouteSegments(
     map,
     segments,
     activeSegmentIndex = 0,
+    bicycleDiagnostics,
 ) {
     if (
         !map ||
@@ -203,13 +208,14 @@ export function drawNavigationRouteSegments(
             features: activeNavigationRouteFeatures,
         },
         false,
+        bicycleDiagnostics,
     );
     setRouteVisibility(map, 'walking');
     return true;
 }
 
 /** Returns the previous active index, or false when the update is obsolete. */
-export function setActiveNavigationRouteSegment(map, segmentIndex) {
+export function setActiveNavigationRouteSegment(map, segmentIndex, bicycleDiagnostics) {
     const source = map?.getSource(ROUTE_ID);
     if (
         !source ||
@@ -231,6 +237,7 @@ export function setActiveNavigationRouteSegment(map, segmentIndex) {
             },
         }),
     );
+    bicycleDiagnostics?.countRouteUpdate();
     source.setData({
         type: 'FeatureCollection',
         features: updatedFeatures,
