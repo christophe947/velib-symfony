@@ -39,6 +39,7 @@ export function createCameraController(
     const MAX_NAVIGATION_FRAME_DELTA_MS = 64;
     const MIN_NAVIGATION_POSITION_DURATION_MS = 80;
     const MAX_NAVIGATION_POSITION_DURATION_MS = 350;
+    const MAX_BICYCLE_POSITION_DURATION_MS = 1200;
     const MAX_NAVIGATION_POSITION_AGE_MS = 10_000;
     const THREE_D_PITCH_THRESHOLD = 30;
 
@@ -342,16 +343,26 @@ export function createCameraController(
         navigationVisualStartPosition = navigationVisualPosition;
         navigationVisualTargetPosition = nextTarget;
         navigationVisualStartTime = performance.now();
-        navigationVisualDuration = Math.max(
-            MIN_NAVIGATION_POSITION_DURATION_MS,
-            Math.min(
-                MAX_NAVIGATION_POSITION_DURATION_MS,
-                (previousTimestamp === null
-                    ? MIN_NAVIGATION_POSITION_DURATION_MS * 2
-                    : timestamp - previousTimestamp) *
-                    0.4,
-            ),
-        );
+        const gpsInterval =
+            previousTimestamp === null
+                ? MIN_NAVIGATION_POSITION_DURATION_MS * 2
+                : timestamp - previousTimestamp;
+        navigationVisualDuration =
+            navigationMode === 'bicycle'
+                ? Math.max(
+                      MIN_NAVIGATION_POSITION_DURATION_MS,
+                      Math.min(
+                          MAX_BICYCLE_POSITION_DURATION_MS,
+                          gpsInterval,
+                      ),
+                  )
+                : Math.max(
+                      MIN_NAVIGATION_POSITION_DURATION_MS,
+                      Math.min(
+                          MAX_NAVIGATION_POSITION_DURATION_MS,
+                          gpsInterval * 0.4,
+                      ),
+                  );
 
         if (
             navigationVisualStartPosition.longitude === nextTarget.longitude &&
