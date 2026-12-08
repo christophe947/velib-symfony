@@ -509,6 +509,7 @@ export async function activateCompass(
     onReading,
     onError,
     canControlCamera = () => true,
+    canActivate,
 ) {
     await startCompass((reading) => {
         const isReadingAccepted =
@@ -528,7 +529,7 @@ export async function activateCompass(
     }, (error) => {
         hideUserMarkerCompass(map);
         onError?.(error);
-    });
+    }, canActivate);
 }
 
 export async function reactivateCompassIfEligible(map) {

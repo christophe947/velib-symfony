@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 
 const source = await readFile(new URL('../assets/maplibre/navigation/compass.js', import.meta.url), 'utf8');
 const moduleUrl = `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
@@ -152,4 +153,170 @@ test('stop removes both listeners and a later start reuses permission', async (t
     assert.equal(compass.permissions.length, 1);
     compass.stopCompass();
     compass.assertListeners(0);
+});
+
+const panelSource = await readFile(new URL('../assets/maplibre/navigation/stationPanel.js', import.meta.url), 'utf8');
+const mapSource = await readFile(new URL('../assets/maplibre/map.js', import.meta.url), 'utf8');
+const sessionSource = await readFile(new URL('../assets/maplibre/navigation/navigationSession.js', import.meta.url), 'utf8');
+const { NavigationSession } = await import(`data:text/javascript;base64,${Buffer.from(sessionSource).toString('base64')}`);
+
+function fromSource(source, start, end) {
+    const first = source.indexOf(start);
+    const last = end ? source.indexOf(end, first) : source.length;
+    assert.ok(first >= 0 && last > first, start);
+    return source.slice(first, last);
+}
+
+const plannerFunctions = [
+    fromSource(panelSource, 'function cancelPlannerCalculation(', 'function waitForAbortableResult('),
+    fromSource(panelSource, 'async function startNavigationSession(', 'export function initStationPanel('),
+    fromSource(panelSource, 'function showRoutePlanner(', 'async function calculatePlannerRoute('),
+    fromSource(panelSource, 'async function startPlannerNavigation(', 'function renderEmptyPanel('),
+    fromSource(mapSource, 'export async function activateCompass(').replaceAll('export async', 'async'),
+].join('\n');
+
+async function createPlannerHarness(t, { canUseCompass = false } = {}) {
+    const compass = await createHarness(t);
+    const route = {
+        type: 'pedestrian',
+        segments: [{
+            mode: 'pedestrian', geometry: [[2, 48], [2.01, 48.01]],
+            destination: { longitude: 2.01, latitude: 48.01 }, distance: 1, duration: 600,
+        }],
+    };
+    const button = {};
+    const readings = [];
+    const installedRoutes = [];
+    let watchCount = 0;
+    let onPrepareCamera;
+    const noop = () => {};
+    const navigationSession = new NavigationSession({
+        navigationEngine: {
+            setNavigationRoute: (geometry) => installedRoutes.push(geometry),
+            getNavigationMode: () => 'pedestrian', stopNavigationProcessing: noop, updateNavigationProgress: noop,
+            beginRouteReplacement: noop, cancelRouteReplacement: noop, commitRouteReplacement: noop,
+        },
+        gps: { requestPosition: noop, startWatchingPosition: () => ++watchCount, clearWatch: noop },
+        mapEffects: {
+            drawNavigationRoute: noop, clearPlannerRoutePreview: noop, clearNavigation: noop,
+            showUserPosition: noop, setUserFollowing: noop, startBackgroundTracking: noop, stopBackgroundTracking: noop,
+            setNavigationActive: noop, setNavigationMode: noop, showNavigationDestination: noop,
+        },
+        compass: { activate: () => assert.fail('Le planificateur a déjà demandé la permission'), stop: compass.stopCompass, reactivateIfEligible: noop },
+        wakeLock: { start: noop, stop: noop },
+    });
+    const isNavigationStarted = () => navigationSession.isActive();
+    const panel = runInNewContext(`${plannerFunctions}\n({ startPlannerNavigation, showRoutePlanner, closeRoutePlanner })`, {
+        console, ...compass, navigationSession,
+        element: { hidden: true }, plannerElement: { hidden: true, querySelector: () => null },
+        routePreviewElement: { hidden: false, querySelector: () => button },
+        routePreviewData: route, routePreviewRequestId: 0, navigationSessionId: 0,
+        routePreviewAbortController: null, routePlannerController: null, activeRouteCalculationRequestId: null,
+        isRoutePlannerOpen: true, isRoutePreviewOpen: true, isPlannerRouteOutdated: false,
+        isPlannerNavigationStarting: false, finishJoinCalculation: null, isNavigationActive: false,
+        activeNavigationStation: null, activeNavigationRouteSummary: null,
+        multimodalNavigationMessage: '', multimodalNavigationMessageIsError: false,
+        isNavigationStarted, isNavigationFlowActive: isNavigationStarted, isPlannerNavigationActive: isNavigationStarted,
+        isValidPlannerPreview: () => true, isValidPlannerRoute: () => true,
+        renderPlannerPreview: noop, setPlannerPreviewMessage: noop, drawRoutePreview: noop,
+        getCameraController: () => ({ canUseCompass: () => canUseCompass }),
+        updateCameraFromCompass: (_, reading) => { readings.push(reading.compassHeading); return true; },
+        showUserMarkerCompass: noop, hideUserMarkerCompass: noop,
+        formatDistance: String, formatDuration: String,
+        restoreNavigationCamera: () => onPrepareCamera?.(),
+    });
+    const map = {};
+    return {
+        ...compass, route, readings, installedRoutes, navigationSession,
+        get watchCount() { return watchCount; },
+        start: () => panel.startPlannerNavigation(map, Promise.resolve()),
+        open: () => panel.showRoutePlanner(false, map),
+        close: () => panel.closeRoutePlanner(false),
+        setCameraPreparation: (callback) => { onPrepareCamera = callback; },
+    };
+}
+
+for (const reopen of [false, true]) {
+    test(`un accord tardif ne réactive pas la boussole après ${reopen ? 'fermeture puis réouverture' : 'fermeture'} du planificateur`, async (t) => {
+        const planner = await createPlannerHarness(t, { canUseCompass: reopen });
+        const start = planner.start();
+        assert.equal(planner.permissions.length, 1);
+        planner.close();
+        if (reopen) planner.open();
+        planner.permissions[0]('granted');
+        await start;
+        await new Promise(setImmediate);
+
+        planner.assertListeners(0);
+        assert.deepEqual(planner.installedRoutes, []);
+        assert.equal(planner.watchCount, 0);
+        assert.equal(planner.canReactivateCompass(), true);
+        await planner.startCompass();
+        assert.equal(planner.permissions.length, 1);
+        planner.assertListeners(1);
+    });
+}
+
+test('le refus tardif d’une permission annulée laisse le planificateur réessayer', async (t) => {
+    const planner = await createPlannerHarness(t);
+    const errors = t.mock.method(console, 'error', () => {});
+    const first = planner.start();
+    planner.close();
+    planner.open();
+    planner.permissions[0]('denied');
+    await first;
+
+    planner.assertListeners(0);
+    assert.equal(errors.mock.callCount(), 0);
+    assert.equal(planner.canReactivateCompass(), false);
+
+    const retry = planner.start();
+    assert.equal(planner.permissions.length, 2);
+    planner.permissions[1]('granted');
+    await retry;
+    assert.deepEqual(planner.installedRoutes, [planner.route.segments[0].geometry]);
+    assert.equal(planner.watchCount, 1);
+    planner.assertListeners(1);
+    planner.emitReading(84);
+    assert.deepEqual(planner.readings, [84]);
+});
+
+test('l’ancienne demande du planificateur laisse une demande de boussole plus récente aux commandes', async (t) => {
+    const planner = await createPlannerHarness(t, { canUseCompass: true });
+    const outdated = planner.start();
+    planner.close();
+    const readings = [];
+    const current = planner.startCompass((reading) => readings.push(reading.compassHeading));
+    assert.equal(planner.permissions.length, 1);
+
+    planner.permissions[0]('granted');
+    await Promise.all([outdated, current]);
+    await new Promise(setImmediate);
+    planner.assertListeners(1);
+    assert.deepEqual(planner.installedRoutes, []);
+    planner.emitReading(110);
+    assert.deepEqual(readings, [110]);
+    assert.deepEqual(planner.readings, []);
+});
+
+test('arrêter le démarrage du planificateur pendant la préparation caméra libère les écouteurs', async (t) => {
+    const planner = await createPlannerHarness(t);
+    let finishCamera;
+    let cameraStarted;
+    const preparing = new Promise((resolve) => { cameraStarted = resolve; });
+    planner.setCameraPreparation(() => {
+        cameraStarted();
+        return new Promise((resolve) => { finishCamera = resolve; });
+    });
+    const start = planner.start();
+    planner.permissions[0]('granted');
+    await preparing;
+    planner.assertListeners(1);
+
+    planner.navigationSession.stop();
+    finishCamera();
+    await start;
+    planner.assertListeners(0);
+    assert.equal(planner.watchCount, 0);
+    assert.equal(planner.canReactivateCompass(), true);
 });

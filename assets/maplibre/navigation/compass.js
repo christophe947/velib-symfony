@@ -56,7 +56,11 @@ function getCompassHeading(event) {
 /**
  * Démarre l'écoute du capteur d'orientation.
  */
-export async function startCompass(onReading, onError) {
+export async function startCompass(onReading, onError, canActivate = () => true) {
+    if (!canActivate()) {
+        return;
+    }
+
     const requestId = ++compassRequestId;
     // Actualise les callbacks à chaque appel.
     onReadingCallback = onReading;
@@ -94,7 +98,7 @@ export async function startCompass(onReading, onError) {
                 });
             await permissionRequest;
 
-            if (requestId !== compassRequestId) {
+            if (requestId !== compassRequestId || !canActivate()) {
                 return;
             }
         }
@@ -138,7 +142,7 @@ export async function startCompass(onReading, onError) {
 
         console.log('🧭 Écoute du capteur démarrée.');
     } catch (error) {
-        if (requestId !== compassRequestId) {
+        if (requestId !== compassRequestId || !canActivate()) {
             return;
         }
 

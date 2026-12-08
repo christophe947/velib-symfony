@@ -2051,6 +2051,13 @@ async function startPlannerNavigation(map, styleReady) {
             : 'Vérification de la position GPS…',
     );
 
+    const isCurrentPlannerStart = () =>
+        requestId === routePreviewRequestId &&
+        routePreviewData === route &&
+        isRoutePlannerOpen &&
+        isRoutePreviewOpen &&
+        !isNavigationFlowActive();
+
     // Lance la demande de permission dans le geste du clic. Les lectures ne
     // pilotent la caméra qu'après la restauration de la vue de navigation.
     const compassActivation =
@@ -2063,14 +2070,8 @@ async function startPlannerNavigation(map, styleReady) {
                       console.error('Boussole indisponible :', error);
                   },
                   () => canControlCamera,
+                  isCurrentPlannerStart,
               );
-
-    const isCurrentPlannerStart = () =>
-        requestId === routePreviewRequestId &&
-        routePreviewData === route &&
-        isRoutePlannerOpen &&
-        isRoutePreviewOpen &&
-        !isNavigationFlowActive();
 
     try {
         // La demande de permission boussole a été déclenchée dans le clic.
@@ -2170,24 +2171,6 @@ async function startPlannerNavigation(map, styleReady) {
         }
     } finally {
         isPlannerNavigationStarting = false;
-
-        if (!isNavigationStarted() && sessionId === null) {
-            void compassActivation
-                .then(() => {
-                    if (
-                        !isPlannerNavigationStarting &&
-                        !isNavigationStarted()
-                    ) {
-                        return reactivateCompassIfEligible(map);
-                    }
-                })
-                .catch((error) => {
-                    console.error(
-                        'Impossible de rétablir la boussole après le démarrage annulé :',
-                        error,
-                    );
-                });
-        }
 
         if (!isNavigationStarted()) {
             const button = routePreviewElement?.querySelector(
