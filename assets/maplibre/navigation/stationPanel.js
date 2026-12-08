@@ -21,6 +21,7 @@ import {
     showUserMarker,
     updateNavigationPosition,
     recenterOnUser,
+    recenterOnNextNavigationFix,
     requestNavigation3DView,
     clearNavigationMap,
     ensure2DView,
@@ -545,7 +546,12 @@ function handleRoutePlannerStateChange(selections, map) {
 
 }
 
-async function restoreNavigationCamera(map, station, sessionId) {
+async function restoreNavigationCamera(
+    map,
+    station,
+    sessionId,
+    { recenterOnFirstFix = false } = {},
+) {
     if (!(await requestNavigation3DView())) {
         return false;
     }
@@ -567,6 +573,8 @@ async function restoreNavigationCamera(map, station, sessionId) {
 
     if (navigationSession.isFreshPosition(lastKnownPosition)) {
         await recenterOnUser(map, lastKnownPosition);
+    } else if (recenterOnFirstFix) {
+        recenterOnNextNavigationFix();
     } else {
         // Le prochain relevé GPS reprendra le suivi sans recentrer sur une position périmée.
         setUserFollowing(true);
@@ -1152,7 +1160,10 @@ async function startNavigationSession(
                 element.hidden = true;
             }
         },
-        prepareCamera: () => restoreNavigationCamera(map, station, sessionId),
+        prepareCamera: () =>
+            restoreNavigationCamera(map, station, sessionId, {
+                recenterOnFirstFix: true,
+            }),
         onCameraReady,
     });
 
@@ -2139,7 +2150,9 @@ async function startPlannerNavigation(map, styleReady) {
                     }
                 },
                 prepareCamera: () =>
-                    restoreNavigationCamera(map, null, sessionId),
+                    restoreNavigationCamera(map, null, sessionId, {
+                        recenterOnFirstFix: true,
+                    }),
                 onCameraReady: () => {
                     canControlCamera = true;
                 },

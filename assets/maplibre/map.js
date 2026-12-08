@@ -447,6 +447,10 @@ export function recenterOnUser(map, position) {
     return getCameraController()?.recenter(position);
 }
 
+export function recenterOnNextNavigationFix() {
+    getCameraController()?.recenterOnNextNavigationFix();
+}
+
 export function followUserPosition(map, position) {
     if (!map || !position) return;
 

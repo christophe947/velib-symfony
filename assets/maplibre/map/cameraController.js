@@ -20,6 +20,7 @@ export function createCameraController(
     let lastGpsPosition = null;
     let navigationOrientationHeading = null;
     let navigationMode = null;
+    let isInitialRecenterPending = false;
     let navigationCameraFrameId = null;
     let navigationCameraFrameGeneration = 0;
     let lastNavigationCameraFrameTime = null;
@@ -131,7 +132,12 @@ export function createCameraController(
         return transition;
     }
 
-    async function setView(nextIs3D = !is3D) {
+    async function setView(nextIs3D) {
+        if (nextIs3D === undefined) {
+            isInitialRecenterPending = false;
+            nextIs3D = !is3D;
+        }
+
         const wasFollowing = isFollowingUser;
         const wasInteracting = isCameraInteractionActive;
         let reachedTarget = true;
@@ -202,6 +208,7 @@ export function createCameraController(
         isFollowingUser = enabled;
 
         if (!enabled) {
+            isInitialRecenterPending = false;
             onCompassControlSuspended();
         }
 
@@ -316,6 +323,11 @@ export function createCameraController(
         lastNavigationVisualGpsTimestamp = timestamp;
         lastGpsPosition = gpsPosition;
         updateGpsNavigationHeading(gpsPosition);
+
+        if (isInitialRecenterPending && canFollowNavigationPosition()) {
+            recenter(gpsPosition, displayedPosition);
+            return true;
+        }
 
         const nextTarget = { ...displayedPosition };
 
@@ -505,6 +517,7 @@ export function createCameraController(
         initialPosition = null,
         mode = 'pedestrian',
     ) {
+        isInitialRecenterPending = false;
         cancelNavigationCameraFrames();
         navigationVisualStartPosition = null;
         navigationVisualTargetPosition = null;
@@ -562,6 +575,7 @@ export function createCameraController(
     }
 
     function clearNavigationVisualPosition() {
+        isInitialRecenterPending = false;
         if (navigationMode === 'bicycle') {
             lastStableHeading = null;
         }
@@ -634,11 +648,16 @@ export function createCameraController(
         return true;
     }
 
-    function recenter(position) {
+    function recenterOnNextNavigationFix() {
+        isInitialRecenterPending = canFollowNavigationPosition();
+    }
+
+    function recenter(position, displayedPosition = position) {
         if (!position) {
             return;
         }
 
+        isInitialRecenterPending = false;
         lastGpsPosition = position;
         if (!shouldUseGpsHeading()) {
             const age = Date.now() - position.timestamp;
@@ -651,7 +670,7 @@ export function createCameraController(
                     position.timestamp >= lastNavigationVisualGpsTimestamp);
 
             if (isFreshNavigationPosition) {
-                navigationVisualPosition = { ...position };
+                navigationVisualPosition = { ...displayedPosition };
                 navigationVisualStartPosition = null;
                 navigationVisualTargetPosition = null;
                 navigationVisualStartTime = null;
@@ -669,7 +688,7 @@ export function createCameraController(
         cancelNavigationCameraFrames();
 
         return animateCamera({
-            center: [position.longitude, position.latitude],
+            center: [displayedPosition.longitude, displayedPosition.latitude],
             zoom: is3D ? 17.5 : 17,
             pitch: is3D ? 55 : 0,
             duration: 500,
@@ -748,7 +767,6 @@ export function createCameraController(
         function suspendCameraControl() {
             clearTimeout(cameraResumeTimeout);
             cancelNavigationCameraFrames();
-            onCompassControlSuspended();
 
             console.log('Suspension caméra déclenchée', {
                 following: isFollowingUser,
@@ -756,8 +774,7 @@ export function createCameraController(
             });
 
             isCameraInteractionActive = true;
-            isFollowingUser = false;
-            requestNavigationCameraFrame();
+            setFollowing(false);
         }
 
         function scheduleCameraResume() {
@@ -770,6 +787,7 @@ export function createCameraController(
         }
 
         function pauseNavigationCameraForMouseDown() {
+            isInitialRecenterPending = false;
             isMouseCameraGestureActive = true;
             cancelNavigationCameraFrames();
             onCompassControlSuspended();
@@ -876,6 +894,7 @@ export function createCameraController(
         setNavigationMode,
         updateNavigationVisualPosition,
         clearNavigationVisualPosition,
+        recenterOnNextNavigationFix,
         recenter,
         followPosition,
         initManualCameraControl,

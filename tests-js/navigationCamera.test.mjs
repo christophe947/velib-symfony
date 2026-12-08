@@ -11,6 +11,13 @@ const cameraSource = await readFile(
 const { createCameraController } = await import(
     `data:text/javascript;base64,${Buffer.from(cameraSource).toString('base64')}`
 );
+const sessionSource = await readFile(
+    new URL('../assets/maplibre/navigation/navigationSession.js', import.meta.url),
+    'utf8',
+);
+const { NavigationSession } = await import(
+    `data:text/javascript;base64,${Buffer.from(sessionSource).toString('base64')}`
+);
 
 const panelSource = await readFile(
     new URL('../assets/maplibre/navigation/stationPanel.js', import.meta.url),
@@ -108,18 +115,18 @@ class MapDouble extends EventEmitter {
 
 function setup({
     startIn3D = false,
-    initialPosition = position,
+    initialPosition = fix(),
     requestCompass = async () => {},
 } = {}) {
     const map = new MapDouble();
     const compassRequests = [];
     const views = [];
     const station = { id: 1 };
-    const session = { active: true, id: 1, station };
+    const session = { active: true, id: 1, station, initialPosition };
     const markerPositions = [];
     const camera = createCameraController(map, {
-        onNavigationPositionFrame: (position) => markerPositions.push(position),
         onViewModeChange: (is3D) => views.push(is3D),
+        onNavigationPositionFrame: (position) => markerPositions.push(position),
         onCompassActivationRequested: () => {
             compassRequests.push(true);
             return requestCompass();
@@ -139,18 +146,19 @@ function setup({
         get displayedStation() { return session.station; },
         get navigationSessionId() { return session.id; },
         navigationSession: {
-            getLastKnownPosition: () => initialPosition,
-            isFreshPosition: (fix) => fix !== null,
+            getLastKnownPosition: () => session.initialPosition,
+            isFreshPosition: NavigationSession.prototype.isFreshPosition,
         },
         isNavigationStarted: () => session.active,
         stationsMatch: (a, b) => a.id === b.id,
         recenterOnUser: (_, fix) => camera.recenter(fix),
+        recenterOnNextNavigationFix: camera.recenterOnNextNavigationFix,
         setUserFollowing: camera.setFollowing,
     };
     const restore = runInNewContext(`(${restoreCameraSource})`, dependencies);
     return {
         map, camera, compassRequests, views, session, markerPositions,
-        restore: () => restore(map, station, session.id),
+        restore: (options) => restore(map, station, session.id, options),
     };
 }
 
@@ -279,6 +287,145 @@ test('un recentrage manuel remplace la bascule interrompue sans second recentrag
     map.endMovement();
     await manualRecenter;
     assert.equal(map.listenerCount('moveend'), 0);
+});
+
+const initialCameraOptions = { recenterOnFirstFix: true };
+
+for (const [label, startIn3D, expired, mode] of [
+    ['en 2D sans fix', false, false, 'bicycle'],
+    ['en 3D sans fix', true, false, 'pedestrian'],
+    ['avec un fix expiré', false, true, 'pedestrian'],
+]) {
+    test(`démarrage ${label} et zoom unique au premier fix utilisable`, async (t) => {
+        mockAnimationFrames(t);
+        const { map, camera, markerPositions, restore } = setup({
+            startIn3D,
+            initialPosition: expired ? fix(Date.now() - 11_000) : null,
+        });
+        camera.beginNavigationPositionTracking(null, mode);
+        const preparation = restore(initialCameraOptions);
+        if (!startIn3D) map.endMovement();
+
+        assert.equal(await preparation, true);
+        assert.equal(map.moves.filter(({ zoom }) => zoom !== undefined).length, 0);
+
+        const stale = fix(Date.now() - 11_000);
+        assert.equal(camera.updateNavigationVisualPosition(stale, stale), false);
+        assert.equal(markerPositions.length, 0);
+        const firstFix = fix(Date.now() - 100);
+        const projectedFix = { ...firstFix, longitude: 2.001 };
+        assert.equal(camera.updateNavigationVisualPosition(firstFix, projectedFix), true);
+        assert.deepEqual(markerPositions, [projectedFix]);
+        assert.deepEqual(map.moves.at(-1), {
+            center: [2.001, 48], zoom: 17.5, pitch: 55, duration: 500, essential: true,
+        });
+
+        const secondFix = fix(firstFix.timestamp + 1);
+        assert.equal(camera.updateNavigationVisualPosition(secondFix, secondFix), true);
+        map.endMovement();
+        const thirdFix = fix(firstFix.timestamp + 2);
+        assert.equal(camera.updateNavigationVisualPosition(thirdFix, thirdFix), true);
+        assert.equal(map.moves.filter(({ zoom }) => zoom !== undefined).length, 1);
+        assert.equal(map.listenerCount('moveend'), 0);
+    });
+}
+
+test('un fix récent garde le zoom immédiat sans recentrage au fix du watch', async (t) => {
+    mockAnimationFrames(t);
+    const initialPosition = fix(Date.now() - 100);
+    const { map, camera, restore } = setup({ startIn3D: true, initialPosition });
+    camera.beginNavigationPositionTracking(initialPosition, 'bicycle');
+    const preparation = restore(initialCameraOptions);
+    await new Promise(setImmediate);
+    assert.equal(map.moves[0].zoom, 17.5);
+    map.endMovement();
+    assert.equal(await preparation, true);
+
+    const firstFix = fix(initialPosition.timestamp + 1);
+    assert.equal(camera.updateNavigationVisualPosition(firstFix, firstFix), true);
+    assert.equal(map.moves.length, 1);
+});
+
+test('un geste manuel annule le zoom différé, même si le suivi reprend avant le fix', async (t) => {
+    mockAnimationFrames(t);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { map, camera, restore } = setup({ startIn3D: true, initialPosition: null });
+    camera.beginNavigationPositionTracking(null, 'bicycle');
+    assert.equal(await restore(initialCameraOptions), true);
+    map.emit('touchstart');
+    assert.equal(camera.isFollowing(), false);
+    map.emit('touchend');
+    t.mock.timers.tick(500);
+    camera.setFollowing(true);
+
+    const firstFix = fix();
+    assert.equal(camera.updateNavigationVisualPosition(firstFix, firstFix), true);
+    assert.deepEqual(map.moves, []);
+});
+
+test('la préparation sans fix ne réactive pas un suivi déjà suspendu', async (t) => {
+    mockAnimationFrames(t);
+    const { map, camera, restore } = setup({ startIn3D: true, initialPosition: null });
+    camera.beginNavigationPositionTracking(null, 'bicycle');
+    camera.setFollowing(false);
+    assert.equal(await restore(initialCameraOptions), true);
+
+    const firstFix = fix();
+    assert.equal(camera.updateNavigationVisualPosition(firstFix, firstFix), true);
+    assert.equal(camera.isFollowing(), false);
+    assert.deepEqual(map.moves, []);
+});
+
+test('une bascule de vue demandée par l’utilisateur annule le zoom différé', async (t) => {
+    mockAnimationFrames(t);
+    const { map, camera, restore } = setup({ startIn3D: true, initialPosition: null });
+    camera.beginNavigationPositionTracking(null, 'bicycle');
+    assert.equal(await restore(initialCameraOptions), true);
+    const manualView = camera.setView();
+    map.endMovement();
+    await manualView;
+
+    const firstFix = fix();
+    assert.equal(camera.updateNavigationVisualPosition(firstFix, firstFix), true);
+    assert.equal(map.getPitch(), 0);
+    assert.equal(map.moves.length, 1);
+    assert.equal(map.moves[0].zoom, undefined);
+});
+
+test('un arrêt avant le premier fix annule le zoom, puis une nouvelle session peut le demander', async (t) => {
+    mockAnimationFrames(t);
+    const { map, camera, session, restore } = setup({ startIn3D: true, initialPosition: null });
+    camera.beginNavigationPositionTracking(null, 'bicycle');
+    assert.equal(await restore(initialCameraOptions), true);
+    session.active = false;
+    camera.setFollowing(false);
+    camera.clearPendingPosition();
+    const lateFix = fix(Date.now() - 10);
+    assert.equal(camera.updateNavigationVisualPosition(lateFix, lateFix), false);
+
+    session.active = true;
+    session.id++;
+    camera.beginNavigationPositionTracking(null, 'pedestrian');
+    camera.setFollowing(true);
+    assert.equal(await restore(initialCameraOptions), true);
+    const firstFix = fix(lateFix.timestamp + 1);
+    assert.equal(camera.updateNavigationVisualPosition(firstFix, firstFix), true);
+    assert.equal(map.moves.length, 1);
+    assert.equal(map.moves[0].zoom, 17.5);
+    map.endMovement();
+});
+
+test('un nouveau suivi efface une demande de zoom issue d’une session précédente', async (t) => {
+    mockAnimationFrames(t);
+    const { map, camera, session, restore } = setup({ startIn3D: true, initialPosition: null });
+    camera.beginNavigationPositionTracking(null, 'bicycle');
+    assert.equal(await restore(initialCameraOptions), true);
+
+    session.id++;
+    camera.beginNavigationPositionTracking(null, 'bicycle');
+    const firstFix = fix();
+    assert.equal(camera.updateNavigationVisualPosition(firstFix, firstFix), true);
+    assert.deepEqual(map.moves, []);
 });
 
 function startInterpolation(t, { startIn3D, mode }) {
