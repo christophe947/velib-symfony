@@ -68,9 +68,9 @@ let navigationSessionId = 0;
 let stationPanelRenderId = 0;
 let finishJoinCalculation = null;
 let displayedStation = null;
+let joinRoutePreview = null;
 let activeNavigationStation = null;
 let activeNavigationRouteSummary = null;
-let routeSummaryData = null;
 let pendingDestinationChange = null;
 let destinationChangeError = null;
 
@@ -603,11 +603,9 @@ function scheduleNavigationPaneCollapse(station, sessionId) {
  * Met à jour les informations de distance et de durée
  * affichées dans le panneau de navigation.
  */
-function updateRouteSummary(distance, duration) {
-    routeSummaryData = { distance, duration };
-
+function updateRouteSummary(distance, duration, mode) {
     if (isNavigationStarted()) {
-        activeNavigationRouteSummary = routeSummaryData;
+        activeNavigationRouteSummary = { distance, duration };
     }
 
     if (isPlannerNavigationActive()) {
@@ -649,7 +647,7 @@ function updateRouteSummary(distance, duration) {
         return;
     }
 
-    const navigationMode = navigationEngine.getNavigationMode();
+    const navigationMode = mode ?? navigationEngine.getNavigationMode();
     const travelIcon = navigationMode === 'bicycle' ? '🚲' : '🚶';
 
     routeSummary.innerHTML = `
@@ -838,16 +836,8 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
             return;
         }
 
-        navigationEngine.setNavigationRoute(
-            route.geometry,
-            {
-                latitude: station.latitude,
-                longitude: station.longitude,
-            },
-            route.mode,
-        );
-        displayedStation = station;
-        updateRouteSummary(distance, duration);
+        joinRoutePreview = { segment: route, plannerRequestId: routePreviewRequestId };
+        updateRouteSummary(distance, duration, route.mode);
 
         if (joinStartButton) {
             joinStartButton.dataset.routeMode = route.mode;
@@ -882,7 +872,6 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
 
         if (routeStep === 'presentation') {
             map.stop();
-            navigationEngine.stopNavigationProcessing();
             clearNavigationMap(map);
             if (joinStartButton) {
                 joinStartButton.hidden = true;
@@ -896,7 +885,7 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
             if (routeSummary) {
                 routeSummary.style.display = 'none';
             }
-            routeSummaryData = null;
+            joinRoutePreview = null;
         }
 
         if (routeMessage) {
@@ -937,32 +926,40 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
 
 function startJoinNavigation(map, styleReady, startButton) {
     if (
-        isNavigationStarted() ||
+        !joinRoutePreview ||
+        isNavigationFlowActive() ||
+        element.hidden ||
+        startButton.hidden ||
+        startButton.disabled ||
+        startButton !== element.querySelector('.station-panel-join-start') ||
         element.querySelector('.station-panel-join-option[aria-busy="true"]')
     ) {
         return;
     }
 
-    const routeMode = navigationEngine.getNavigationMode();
+    const { segment, plannerRequestId } = joinRoutePreview;
+    const station = displayedStation;
 
-    if (
-        startButton.dataset.routeMode !== routeMode ||
-        (routeMode !== 'pedestrian' && routeMode !== 'bicycle')
-    ) {
+    if (!stationsMatch(station, segment.destination)) {
         return;
     }
 
-    const station = displayedStation;
     const renderId = stationPanelRenderId;
     const sessionId = ++navigationSessionId;
 
+    joinRoutePreview = null;
     startButton.disabled = true;
     startButton.textContent = 'Démarrage…';
 
-    void startNavigationSession(map, sessionId, {
+    return startNavigationSession(map, sessionId, {
         station,
-        route: null,
-        summary: routeSummaryData,
+        route: { type: segment.mode, segments: [segment] },
+        // Le planificateur peut avoir remplacé le tracé ou le marqueur.
+        routeAlreadyDisplayed: plannerRequestId === routePreviewRequestId,
+        summary: {
+            distance: formatDistance(segment.distance),
+            duration: formatDuration(segment.duration),
+        },
     })
         .catch(async (error) => {
             console.error('Impossible de démarrer la navigation :', error);
@@ -974,7 +971,6 @@ function startJoinNavigation(map, styleReady, startButton) {
             ) {
                 activeNavigationStation = null;
                 activeNavigationRouteSummary = null;
-                routeSummaryData = null;
 
                 try {
                     await updateStationPanel(station, map, styleReady, false);
@@ -1108,6 +1104,7 @@ async function startNavigationSession(
     {
         station,
         route,
+        routeAlreadyDisplayed,
         summary,
         compassActivation,
         onCameraReady,
@@ -1119,12 +1116,12 @@ async function startNavigationSession(
 
     const started = await navigationSession.start({
         route,
+        routeAlreadyDisplayed,
         compassActivation,
         isCurrent: () => sessionId === navigationSessionId,
         onActivating: () => {
             activeNavigationStation = station;
             activeNavigationRouteSummary = summary;
-            routeSummaryData = summary;
         },
         onPreparing: () => {
             if (
@@ -1527,7 +1524,6 @@ function handleMultimodalNavigationEvent(event, map) {
                     distance: formatDistance(event.segment.distance),
                     duration: formatDuration(event.segment.duration),
                 };
-                routeSummaryData = activeNavigationRouteSummary;
             }
             presentMultimodalJourney(map);
             break;
@@ -1570,7 +1566,6 @@ function handleMultimodalNavigationEvent(event, map) {
             multimodalNavigationMessageIsError = false;
             activeNavigationStation = null;
             activeNavigationRouteSummary = null;
-            routeSummaryData = null;
             presentMultimodalJourney(map, { moveToMiddle: true });
             unsubscribeMultimodalNavigation?.();
             unsubscribeMultimodalNavigation = null;
@@ -2124,7 +2119,6 @@ async function startPlannerNavigation(map, styleReady) {
                 onActivating: () => {
                     activeNavigationStation = null;
                     activeNavigationRouteSummary = summary;
-                    routeSummaryData = summary;
                 },
                 onPreparing: () => {
                     if (
@@ -2308,7 +2302,7 @@ function stopNavigation(
     destinationChangeError = null;
     activeNavigationStation = null;
     activeNavigationRouteSummary = null;
-    routeSummaryData = null;
+    joinRoutePreview = null;
     if (wasPlannerNavigation && !shouldRestorePlannerPreview) {
         routePreviewData = null;
         multimodalJourneyPlan = null;
@@ -2553,7 +2547,6 @@ async function startDestinationChange(map, station, styleReady) {
             isPlannerRouteOutdated = false;
         }
         activeNavigationRouteSummary = { distance, duration };
-        routeSummaryData = activeNavigationRouteSummary;
         pendingDestinationChange = null;
         destinationChangeError = null;
 
@@ -2721,6 +2714,7 @@ async function updateStationPanel(
 
     const renderId = ++stationPanelRenderId;
     displayedStation = station;
+    joinRoutePreview = null;
 
     const navigationState = getStationPanelNavigationState(station);
 

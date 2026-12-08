@@ -232,7 +232,6 @@ export class MultimodalNavigationController {
         try {
             const started = await this.#navigationSession.start({
                 ...this.#sessionStartOptions,
-                mode: segment.mode,
                 route: this.#plan,
                 isCurrent,
             });

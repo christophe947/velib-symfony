@@ -197,8 +197,8 @@ export class NavigationSession {
     }
 
     async start({
-        mode,
-        route = null,
+        route,
+        routeAlreadyDisplayed = false,
         compassActivation,
         isCurrent = () => true,
         onActivating,
@@ -210,13 +210,15 @@ export class NavigationSession {
             return false;
         }
 
+        const segment = route?.segments?.[0];
+        if (!segment) {
+            throw new TypeError('Un itinéraire est nécessaire pour démarrer la navigation.');
+        }
+
+        const navigationMode = segment.mode;
         const generation = ++this.#sessionGeneration;
         try {
             this.#mapEffects.stopBackgroundTracking();
-            const navigationMode =
-                mode ?? route?.segments?.[0]?.mode ??
-                this.#navigationEngine.getNavigationMode() ??
-                'pedestrian';
             onActivating?.(navigationMode);
             this.#isActive = true;
             this.#bicycleDiagnostics?.setMode(navigationMode);
@@ -264,18 +266,18 @@ export class NavigationSession {
                 return false;
             }
 
-            if (route) {
-                const segment = route.segments[0];
-
+            if (!routeAlreadyDisplayed) {
                 this.#mapEffects.drawNavigationRoute(route);
-                this.#navigationEngine.setNavigationRoute(
-                    segment.geometry,
-                    {
-                        latitude: segment.destination.latitude,
-                        longitude: segment.destination.longitude,
-                    },
-                    segment.mode,
-                );
+            }
+            this.#navigationEngine.setNavigationRoute(
+                segment.geometry,
+                {
+                    latitude: segment.destination.latitude,
+                    longitude: segment.destination.longitude,
+                },
+                navigationMode,
+            );
+            if (!routeAlreadyDisplayed) {
                 this.#mapEffects.clearPlannerRoutePreview();
             }
 
