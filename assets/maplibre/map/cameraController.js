@@ -439,6 +439,9 @@ export function createCameraController(
 
             navigationCameraFrameId = null;
 
+            const isInterpolatingBicyclePosition =
+                navigationMode === 'bicycle' &&
+                isNavigationVisualPositionAnimating();
             const visualPosition = updateVisualPositionForFrame(timestamp);
 
             const elapsed =
@@ -463,8 +466,12 @@ export function createCameraController(
                 const bearingDifference =
                     ((targetBearing - currentBearing + 540) % 360) - 180;
 
+                const centerTolerance = isInterpolatingBicyclePosition
+                    ? 0
+                    : NAVIGATION_CENTER_TOLERANCE_METERS;
+
                 if (
-                    centerDistance > NAVIGATION_CENTER_TOLERANCE_METERS ||
+                    centerDistance > centerTolerance ||
                     Math.abs(bearingDifference) >
                         NAVIGATION_BEARING_TOLERANCE_DEGREES
                 ) {
