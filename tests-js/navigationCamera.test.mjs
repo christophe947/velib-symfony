@@ -26,6 +26,8 @@ const panelSource = await readFile(
 const restoreCameraSource = panelSource.match(
     /async function restoreNavigationCamera\([^]*?\r?\n\}/,
 )[0];
+const mapSource = await readFile(new URL('../assets/maplibre/map.js', import.meta.url), 'utf8');
+const recenterControlSource = mapSource.match(/class RecenterControl \{[^]*?\r?\n\}/)[0];
 
 const position = { longitude: 2, latitude: 48 };
 
@@ -142,6 +144,7 @@ function setup({
 
     const dependencies = {
         requestNavigation3DView: () => camera.setView(true),
+        isUserFollowing: camera.isFollowing,
         get activeNavigationStation() { return station; },
         get displayedStation() { return session.station; },
         get navigationSessionId() { return session.id; },
@@ -231,7 +234,7 @@ test('une bascule manuelle vers la 2D déjà engagée garde la priorité au dém
 
 test('un geste manuel pendant la bascule empêche la reprise automatique du suivi', async () => {
     const { map, camera, restore } = setup();
-    const preparation = restore();
+    const preparation = restore(initialCameraOptions);
     map.emit('touchstart');
     map.stop();
     assert.equal(await preparation, false);
@@ -289,7 +292,81 @@ test('un recentrage manuel remplace la bascule interrompue sans second recentrag
     assert.equal(map.listenerCount('moveend'), 0);
 });
 
-const initialCameraOptions = { recenterOnFirstFix: true };
+const initialCameraOptions = { isStartup: true };
+
+for (const permission of ['accordée', 'refusée']) {
+    test(`un geste pendant la permission de la station ${permission} préserve la caméra et lance le watch`, async (t) => {
+        mockAnimationFrames(t);
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        t.mock.method(console, 'error', () => {});
+        const { map, camera, restore, session } = setup();
+        let settlePermission;
+        const pendingPermission = new Promise((resolve) => { settlePermission = resolve; });
+        let watchCount = 0;
+        const noop = () => {};
+        const navigationSession = new NavigationSession({
+            navigationEngine: {
+                getNavigationMode: () => 'pedestrian', setNavigationRoute: noop,
+                updateNavigationProgress: noop, stopNavigationProcessing: noop,
+                beginRouteReplacement: noop, cancelRouteReplacement: noop, commitRouteReplacement: noop,
+            },
+            gps: { requestPosition: noop, startWatchingPosition: () => ++watchCount, clearWatch: noop },
+            mapEffects: {
+                stopBackgroundTracking: noop, startBackgroundTracking: noop,
+                setNavigationActive: camera.beginNavigationPositionTracking,
+                setUserFollowing: camera.setFollowing,
+                drawNavigationRoute: noop, clearPlannerRoutePreview: noop, clearNavigation: noop,
+                showUserPosition: noop, setNavigationMode: noop, showNavigationDestination: noop,
+            },
+            compass: {
+                async activate(_, onError) {
+                    await pendingPermission;
+                    if (permission === 'refusée') onError(new Error('Permission refusée'));
+                },
+                stop: noop, reactivateIfEligible: noop,
+            },
+            wakeLock: { start: noop, stop: noop },
+        });
+        navigationSession.rememberPosition(session.initialPosition);
+        const route = { segments: [{ mode: 'pedestrian', geometry: [[2, 48], [2.01, 48]], destination: { longitude: 2.01, latitude: 48 } }] };
+        const start = navigationSession.start({ route, prepareCamera: () => restore(initialCameraOptions) });
+
+        const initialInteraction = camera.getInteractionId();
+        map.emit('dragstart');
+        map.emit('dragend');
+        t.mock.timers.tick(500);
+        assert.equal(watchCount, 0);
+        settlePermission();
+        await new Promise(setImmediate);
+        while (map.movement) {
+            map.endMovement();
+            await new Promise(setImmediate);
+        }
+
+        assert.equal(await start, true);
+        assert.equal(watchCount, 1);
+        assert.deepEqual(map.moves, []);
+        assert.equal(camera.isFollowing(), false);
+        assert.equal(camera.getInteractionId(), initialInteraction + 1);
+    });
+}
+
+test('un geste pendant le recentrage vélo conserve le suivi suspendu après un nouveau fix', async (t) => {
+    mockAnimationFrames(t);
+    const { map, camera, restore, session } = setup({ startIn3D: true });
+    camera.beginNavigationPositionTracking(session.initialPosition, 'bicycle');
+    const preparation = restore(initialCameraOptions);
+    await new Promise(setImmediate);
+    assert.equal(map.moves[0].zoom, 17.5);
+
+    map.emit('dragstart');
+    map.stop();
+    await preparation;
+    assert.equal(camera.isFollowing(), false);
+    const nextFix = { ...fix(session.initialPosition.timestamp + 1), longitude: 2.001 };
+    assert.equal(camera.updateNavigationVisualPosition(nextFix, nextFix), true);
+    assert.equal(map.moves.length, 1);
+});
 
 for (const [label, startIn3D, expired, mode] of [
     ['en 2D sans fix', false, false, 'bicycle'],
@@ -368,12 +445,42 @@ test('la préparation sans fix ne réactive pas un suivi déjà suspendu', async
     const { map, camera, restore } = setup({ startIn3D: true, initialPosition: null });
     camera.beginNavigationPositionTracking(null, 'bicycle');
     camera.setFollowing(false);
-    assert.equal(await restore(initialCameraOptions), true);
+    assert.equal(await restore(initialCameraOptions), false);
 
     const firstFix = fix();
     assert.equal(camera.updateNavigationVisualPosition(firstFix, firstFix), true);
     assert.equal(camera.isFollowing(), false);
     assert.deepEqual(map.moves, []);
+});
+
+test('le bouton de recentrage reprend volontairement le suivi après un geste', async (t) => {
+    mockAnimationFrames(t);
+    const { map, camera, restore } = setup({ startIn3D: true, initialPosition: null });
+    camera.beginNavigationPositionTracking(null, 'bicycle');
+    assert.equal(await restore(initialCameraOptions), true);
+    map.emit('touchstart');
+    assert.equal(camera.isFollowing(), false);
+
+    const position = fix();
+    const RecenterControl = runInNewContext(`(${recenterControlSource})`, {
+        document: {
+            createElement: () => ({
+                setAttribute() {}, appendChild() {},
+                addEventListener(_, handler) { this.click = handler; },
+            }),
+        },
+        requestUserPosition: async () => position,
+        showUserMarker() {}, startBackgroundUserTracking() {},
+        recenterOnUser: (_, fix) => camera.recenter(fix),
+    });
+    const control = new RecenterControl();
+    control.onAdd(map);
+    await control.button.click();
+
+    assert.equal(camera.isFollowing(), true);
+    assert.equal(map.moves.length, 1);
+    assert.equal(map.moves[0].zoom, 17.5);
+    map.endMovement();
 });
 
 test('une bascule de vue demandée par l’utilisateur annule le zoom différé', async (t) => {

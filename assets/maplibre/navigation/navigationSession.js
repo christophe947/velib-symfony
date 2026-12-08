@@ -201,6 +201,7 @@ export class NavigationSession {
         routeAlreadyDisplayed = false,
         compassActivation,
         isCurrent = () => true,
+        shouldFollowOnStart = () => true,
         onActivating,
         onPreparing,
         prepareCamera,
@@ -234,7 +235,7 @@ export class NavigationSession {
                     : null,
                 navigationMode,
             );
-            this.#mapEffects.setUserFollowing(true);
+            this.#mapEffects.setUserFollowing(shouldFollowOnStart());
             this.#wakeLock.start();
             this.#compassExpected = navigationMode !== 'bicycle';
 

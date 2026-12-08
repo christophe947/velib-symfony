@@ -383,6 +383,14 @@ export function setUserFollowing(enabled) {
     getCameraController()?.setFollowing(enabled);
 }
 
+export function isUserFollowing() {
+    return getCameraController()?.isFollowing() ?? false;
+}
+
+export function getCameraInteractionId() {
+    return getCameraController()?.getInteractionId();
+}
+
 export function setNavigationActive(
     enabled,
     initialPosition = null,

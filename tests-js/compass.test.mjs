@@ -188,6 +188,8 @@ async function createPlannerHarness(t, { canUseCompass = false } = {}) {
     const readings = [];
     const installedRoutes = [];
     let watchCount = 0;
+    let cameraInteractionId = 0;
+    let isFollowing = false;
     let onPrepareCamera;
     const noop = () => {};
     const navigationSession = new NavigationSession({
@@ -199,7 +201,8 @@ async function createPlannerHarness(t, { canUseCompass = false } = {}) {
         gps: { requestPosition: noop, startWatchingPosition: () => ++watchCount, clearWatch: noop },
         mapEffects: {
             drawNavigationRoute: noop, clearPlannerRoutePreview: noop, clearNavigation: noop,
-            showUserPosition: noop, setUserFollowing: noop, startBackgroundTracking: noop, stopBackgroundTracking: noop,
+            showUserPosition: noop, startBackgroundTracking: noop, stopBackgroundTracking: noop,
+            setUserFollowing: (enabled) => { isFollowing = enabled; },
             setNavigationActive: noop, setNavigationMode: noop, showNavigationDestination: noop,
         },
         compass: { activate: () => assert.fail('Le planificateur a déjà demandé la permission'), stop: compass.stopCompass, reactivateIfEligible: noop },
@@ -220,6 +223,8 @@ async function createPlannerHarness(t, { canUseCompass = false } = {}) {
         isValidPlannerPreview: () => true, isValidPlannerRoute: () => true,
         renderPlannerPreview: noop, setPlannerPreviewMessage: noop, drawRoutePreview: noop,
         getCameraController: () => ({ canUseCompass: () => canUseCompass }),
+        getCameraInteractionId: () => cameraInteractionId,
+        isUserFollowing: () => isFollowing,
         updateCameraFromCompass: (_, reading) => { readings.push(reading.compassHeading); return true; },
         showUserMarkerCompass: noop, hideUserMarkerCompass: noop,
         formatDistance: String, formatDuration: String,
@@ -229,6 +234,9 @@ async function createPlannerHarness(t, { canUseCompass = false } = {}) {
     return {
         ...compass, route, readings, installedRoutes, navigationSession,
         get watchCount() { return watchCount; },
+        get isFollowing() { return isFollowing; },
+        moveCamera() { cameraInteractionId++; isFollowing = false; },
+        resumeCamera() { isFollowing = true; },
         start: () => panel.startPlannerNavigation(map, Promise.resolve()),
         open: () => panel.showRoutePlanner(false, map),
         close: () => panel.closeRoutePlanner(false),
@@ -276,6 +284,7 @@ test('le refus tardif d’une permission annulée laisse le planificateur réess
     await retry;
     assert.deepEqual(planner.installedRoutes, [planner.route.segments[0].geometry]);
     assert.equal(planner.watchCount, 1);
+    assert.equal(planner.isFollowing, true);
     planner.assertListeners(1);
     planner.emitReading(84);
     assert.deepEqual(planner.readings, [84]);
@@ -297,6 +306,34 @@ test('l’ancienne demande du planificateur laisse une demande de boussole plus 
     planner.emitReading(110);
     assert.deepEqual(readings, [110]);
     assert.deepEqual(planner.readings, []);
+});
+
+for (const permission of ['granted', 'denied']) {
+    test(`un geste pendant la permission du planificateur (${permission}) laisse le suivi suspendu`, async (t) => {
+        const planner = await createPlannerHarness(t);
+        t.mock.method(console, 'error', () => {});
+        assert.equal(planner.isFollowing, false); // L’aperçu suspend déjà le suivi.
+        const start = planner.start();
+        planner.moveCamera();
+        planner.permissions[0](permission);
+        await start;
+
+        assert.deepEqual(planner.installedRoutes, [planner.route.segments[0].geometry]);
+        assert.equal(planner.isFollowing, false);
+        assert.equal(planner.watchCount, 1);
+    });
+}
+
+test('un recentrage volontaire pendant la permission du planificateur conserve le suivi', async (t) => {
+    const planner = await createPlannerHarness(t);
+    const start = planner.start();
+    planner.moveCamera();
+    planner.resumeCamera();
+    planner.permissions[0]('granted');
+    await start;
+
+    assert.equal(planner.isFollowing, true);
+    assert.equal(planner.watchCount, 1);
 });
 
 test('arrêter le démarrage du planificateur pendant la préparation caméra libère les écouteurs', async (t) => {

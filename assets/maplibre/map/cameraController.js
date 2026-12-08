@@ -13,6 +13,7 @@ export function createCameraController(
     let isFollowingUser = false;
     let isCompassCameraPaused = false;
     let isCameraInteractionActive = false;
+    let cameraInteractionId = 0;
     let cameraResumeTimeout = null;
     let lastStableHeading = null;
     let isChangingView = false;
@@ -223,6 +224,10 @@ export function createCameraController(
 
     function isFollowing() {
         return isFollowingUser;
+    }
+
+    function getInteractionId() {
+        return cameraInteractionId;
     }
 
     function canUseCompass() {
@@ -789,6 +794,7 @@ export function createCameraController(
 
     function initManualCameraControl() {
         function suspendCameraControl() {
+            cameraInteractionId++;
             clearTimeout(cameraResumeTimeout);
             cancelNavigationCameraFrames();
 
@@ -911,6 +917,7 @@ export function createCameraController(
         ensure2DView,
         setFollowing,
         isFollowing,
+        getInteractionId,
         canUseCompass,
         getNavigationOrientationHeading,
         updateFromCompass,

@@ -16,6 +16,8 @@ import {
     setActiveNavigationRouteSegment,
     updateWalkingRoute,
     setUserFollowing,
+    isUserFollowing,
+    getCameraInteractionId,
     setNavigationActive,
     setNavigationTravelMode,
     showUserMarker,
@@ -550,9 +552,9 @@ async function restoreNavigationCamera(
     map,
     station,
     sessionId,
-    { recenterOnFirstFix = false } = {},
+    { isStartup = false } = {},
 ) {
-    if (!(await requestNavigation3DView())) {
+    if ((isStartup && !isUserFollowing()) || !(await requestNavigation3DView())) {
         return false;
     }
 
@@ -564,7 +566,8 @@ async function restoreNavigationCamera(
     if (
         !isNavigationStarted() ||
         navigationSessionId !== sessionId ||
-        !hasCurrentTarget
+        !hasCurrentTarget ||
+        (isStartup && !isUserFollowing())
     ) {
         return false;
     }
@@ -573,7 +576,7 @@ async function restoreNavigationCamera(
 
     if (navigationSession.isFreshPosition(lastKnownPosition)) {
         await recenterOnUser(map, lastKnownPosition);
-    } else if (recenterOnFirstFix) {
+    } else if (isStartup) {
         recenterOnNextNavigationFix();
     } else {
         // Le prochain relevé GPS reprendra le suivi sans recentrer sur une position périmée.
@@ -1089,6 +1092,7 @@ async function startNavigationSession(
         routeAlreadyDisplayed,
         summary,
         compassActivation,
+        shouldFollowOnStart,
         onCameraReady,
     },
 ) {
@@ -1100,6 +1104,7 @@ async function startNavigationSession(
         route,
         routeAlreadyDisplayed,
         compassActivation,
+        shouldFollowOnStart,
         isCurrent: () => sessionId === navigationSessionId,
         onActivating: () => {
             activeNavigationStation = station;
@@ -1120,7 +1125,7 @@ async function startNavigationSession(
         },
         prepareCamera: () =>
             restoreNavigationCamera(map, station, sessionId, {
-                recenterOnFirstFix: true,
+                isStartup: true,
             }),
         onCameraReady,
     });
@@ -2030,6 +2035,10 @@ async function startPlannerNavigation(map, styleReady) {
     const firstSegment = route.segments[0];
     const routeMode = firstSegment.mode ?? 'pedestrian';
     const requestId = ++routePreviewRequestId;
+    // L’aperçu a déjà suspendu le suivi avant le clic.
+    const cameraInteractionId = getCameraInteractionId();
+    const shouldFollowOnStart = () =>
+        cameraInteractionId === getCameraInteractionId() || isUserFollowing();
     const startButton = routePreviewElement.querySelector(
         '.route-preview-start',
     );
@@ -2093,6 +2102,7 @@ async function startPlannerNavigation(map, styleReady) {
             ensureMultimodalNavigationSubscription(map);
             const started = await multimodalNavigationController.start(route, {
                 compassActivation,
+                shouldFollowOnStart,
                 isCurrent: () =>
                     requestId === routePreviewRequestId &&
                     routePreviewData === route &&
@@ -2113,7 +2123,7 @@ async function startPlannerNavigation(map, styleReady) {
                 },
                 prepareCamera: () =>
                     restoreNavigationCamera(map, null, sessionId, {
-                        recenterOnFirstFix: true,
+                        isStartup: true,
                     }),
                 onCameraReady: () => {
                     canControlCamera = true;
@@ -2132,6 +2142,7 @@ async function startPlannerNavigation(map, styleReady) {
                 route,
                 summary,
                 compassActivation,
+                shouldFollowOnStart,
                 onCameraReady: () => {
                     canControlCamera = true;
                 },
