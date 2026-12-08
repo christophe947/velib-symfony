@@ -99,113 +99,102 @@ export function createCameraController(
         return true;
     }
 
-    async function toggleView() {
-        // Empêche les transitions successives de se chevaucher.
-        if (isChangingView) {
-            return;
-        }
-
-        isChangingView = true;
-        cancelNavigationCameraFrames();
-        onCompassControlSuspended();
-
-        // Empêche la boussole de perturber la transition 2D / 3D.
-        isCompassCameraPaused = true;
-        requestNavigationCameraFrame();
-
-        // Termine les éventuelles animations précédentes.
+    function animateCamera(options) {
         map.stop();
+        isCompassCameraPaused = true;
 
-        is3D = !is3D;
-
-        const targetPitch = is3D ? 55 : 0;
-
-        onViewModeChange(is3D);
-
-        const transitionPromise = new Promise((resolve) => {
-            map.once('moveend', resolve);
-
-            map.easeTo({
-                pitch: targetPitch,
-                bearing: is3D ? map.getBearing() : 0,
-                duration: 700,
-                essential: true,
-            });
+        const cameraTransition = {};
+        let resolveTransition;
+        const transition = new Promise((resolve) => {
+            resolveTransition = resolve;
         });
-        viewTransitionPromise = transitionPromise;
-
-        try {
-            await transitionPromise;
-        } finally {
-            // La transition est terminée : on autorise de nouveau
-            // les mises à jour de la caméra par la boussole.
-            isChangingView = false;
-            if (viewTransitionPromise === transitionPromise) {
-                viewTransitionPromise = null;
-            }
-            syncViewModeWithCamera();
+        function releaseCamera() {
+            map.off('moveend', onMoveEnd);
             isCompassCameraPaused = false;
-
-            // On récupère la dernière position reçue pendant la transition.
-            if (pendingUserPosition) {
-                const position = pendingUserPosition;
-                pendingUserPosition = null;
-
-                // On reprend le suivi GPS après la transition.
-                followPosition(position);
-            }
-
-            // En 3D hors navigation, active la boussole
-            // uniquement si le suivi GPS est actif.
-            if (is3D && isFollowingUser) {
-                await onCompassActivationRequested();
-            }
-
             requestNavigationCameraFrame();
         }
-    }
-
-    async function waitForViewTransition() {
-        while (isChangingView) {
-            const transitionPromise = viewTransitionPromise;
-
-            if (transitionPromise) {
-                await transitionPromise;
-            } else if (map.isMoving()) {
-                await new Promise((resolve) => {
-                    map.once('moveend', resolve);
-                });
-            } else {
-                // Laisse la transition en cours publier sa promesse avant
-                // de réessayer, sans attendre l'activation de la boussole.
-                await Promise.resolve();
+        function onMoveEnd(event) {
+            if (event.cameraTransition === cameraTransition) {
+                releaseCamera();
+                resolveTransition(Math.abs(map.getPitch() - options.pitch) < 1e-6);
             }
         }
+
+        map.on('moveend', onMoveEnd);
+        try {
+            map.easeTo(options, { cameraTransition });
+        } catch (error) {
+            releaseCamera();
+            throw error;
+        }
+
+        return transition;
+    }
+
+    async function setView(nextIs3D = !is3D) {
+        const wasFollowing = isFollowingUser;
+        const wasInteracting = isCameraInteractionActive;
+        let reachedTarget = true;
+
+        if (isChangingView) {
+            // Respecte la transition déjà demandée, même si sa vue est différente.
+            reachedTarget = await viewTransitionPromise;
+        } else if (is3D !== nextIs3D) {
+            const mayActivateCompass = shouldUseGpsHeading();
+            isChangingView = true;
+            cancelNavigationCameraFrames();
+            onCompassControlSuspended();
+            is3D = nextIs3D;
+            onViewModeChange(is3D);
+
+            try {
+                viewTransitionPromise = animateCamera({
+                    pitch: is3D ? 55 : 0,
+                    bearing: is3D ? map.getBearing() : 0,
+                    duration: 700,
+                    essential: true,
+                });
+                requestNavigationCameraFrame();
+                reachedTarget = await viewTransitionPromise;
+            } finally {
+                isChangingView = false;
+                viewTransitionPromise = null;
+                syncViewModeWithCamera();
+
+                if (pendingUserPosition) {
+                    const position = pendingUserPosition;
+                    pendingUserPosition = null;
+                    followPosition(position);
+                }
+
+                if (mayActivateCompass && is3D && isFollowingUser) {
+                    Promise.resolve(onCompassActivationRequested()).catch((error) => {
+                        console.error('Impossible d’activer la boussole :', error);
+                    });
+                }
+
+                requestNavigationCameraFrame();
+            }
+        }
+
+        return (
+            reachedTarget &&
+            (!wasFollowing || isFollowingUser) &&
+            (wasInteracting || !isCameraInteractionActive) &&
+            !isMouseCameraGestureActive
+        );
     }
 
     async function ensure2DView() {
         while (true) {
-            if (isChangingView) {
-                await waitForViewTransition();
+            if (!isChangingView) {
                 syncViewModeWithCamera();
-                continue;
+                if (!is3D) {
+                    return;
+                }
             }
 
-            syncViewModeWithCamera();
-
-            if (!is3D) {
-                return;
-            }
-
-            const transitionTask = toggleView();
-            const transitionPromise = viewTransitionPromise;
-
-            if (transitionPromise) {
-                transitionTask.catch((error) => {
-                    console.error('La transition de vue a échoué :', error);
-                });
-                await transitionPromise;
-            }
+            await setView(false);
         }
     }
 
@@ -676,25 +665,10 @@ export function createCameraController(
         cameraResumeTimeout = null;
         isCameraInteractionActive = false;
 
-        // Suspend temporairement le contrôle automatique de la caméra.
-        isCompassCameraPaused = true;
-
-        // Réactive le suivi.
         setFollowing(true);
-
         cancelNavigationCameraFrames();
 
-        // Termine les animations précédentes.
-        map.stop();
-
-        // Attend la fin du recentrage avant de réactiver la boussole.
-        map.once('moveend', () => {
-            isCompassCameraPaused = false;
-            requestNavigationCameraFrame();
-        });
-
-        // Une seule animation pour le recentrage et le zoom.
-        map.easeTo({
+        return animateCamera({
             center: [position.longitude, position.latitude],
             zoom: is3D ? 17.5 : 17,
             pitch: is3D ? 55 : 0,
@@ -891,7 +865,7 @@ export function createCameraController(
     });
 
     return {
-        toggleView,
+        setView,
         ensure2DView,
         setFollowing,
         isFollowing,

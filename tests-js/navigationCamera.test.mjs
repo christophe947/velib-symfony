@@ -1,0 +1,381 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { readFile } from 'node:fs/promises';
+import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const cameraSource = await readFile(
+    new URL('../assets/maplibre/map/cameraController.js', import.meta.url),
+    'utf8',
+);
+const { createCameraController } = await import(
+    `data:text/javascript;base64,${Buffer.from(cameraSource).toString('base64')}`
+);
+
+const panelSource = await readFile(
+    new URL('../assets/maplibre/navigation/stationPanel.js', import.meta.url),
+    'utf8',
+);
+const restoreCameraSource = panelSource.match(
+    /async function restoreNavigationCamera\([^]*?\r?\n\}/,
+)[0];
+
+const position = { longitude: 2, latitude: 48 };
+
+function fix(timestamp = Date.now()) {
+    return { ...position, timestamp, accuracy: 5, heading: 120, speed: 4 };
+}
+
+function mockAnimationFrames(t) {
+    let frameId = 0;
+    let timestamp = 0;
+    const callbacks = new Map();
+    for (const [name, value] of [
+        ['requestAnimationFrame', (callback) => {
+            callbacks.set(++frameId, callback);
+            return frameId;
+        }],
+        ['cancelAnimationFrame', (id) => callbacks.delete(id)],
+        ['performance', { now: () => timestamp }],
+    ]) {
+        const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+        Object.defineProperty(globalThis, name, { configurable: true, value });
+        t.after(() => previous
+            ? Object.defineProperty(globalThis, name, previous)
+            : delete globalThis[name]);
+    }
+    return {
+        get pending() { return callbacks.size; },
+        step(time) {
+            timestamp = time;
+            for (const [id, callback] of [...callbacks]) {
+                if (callbacks.delete(id)) callback(time);
+            }
+        },
+    };
+}
+
+class MapDouble extends EventEmitter {
+    pitch = 0;
+    center = [position.longitude, position.latitude];
+    moves = [];
+    jumps = [];
+    movement = null;
+    canvas = { addEventListener() {}, ownerDocument: { addEventListener() {} } };
+
+    getPitch() { return this.pitch; }
+    getBearing() { return 90; }
+    getCenter() {
+        const [longitude, latitude] = this.center;
+        return {
+            distanceTo: (target) => Array.isArray(target)
+                ? 111_195 * Math.hypot(target[0] - longitude, target[1] - latitude)
+                : 0,
+        };
+    }
+    getCanvasContainer() { return this.canvas; }
+
+    easeTo(options, eventData) {
+        this.stop();
+        this.moves.push(options);
+        this.movement = { options, eventData };
+        this.emit('movestart', eventData);
+    }
+
+    jumpTo(options, eventData) {
+        this.stop();
+        this.jumps.push(options);
+        this.center = options.center;
+        this.emit('movestart', eventData);
+    }
+
+    endMovement(pitch = this.movement.options.pitch) {
+        const { options } = this.movement;
+        this.pitch = pitch;
+        if (options.center) this.center = options.center;
+        this.emit('pitch');
+        this.stop();
+    }
+
+    stop() {
+        if (this.movement) {
+            const { eventData } = this.movement;
+            this.movement = null;
+            this.emit('moveend', eventData);
+        }
+    }
+}
+
+function setup({
+    startIn3D = false,
+    initialPosition = position,
+    requestCompass = async () => {},
+} = {}) {
+    const map = new MapDouble();
+    const compassRequests = [];
+    const views = [];
+    const station = { id: 1 };
+    const session = { active: true, id: 1, station };
+    const markerPositions = [];
+    const camera = createCameraController(map, {
+        onNavigationPositionFrame: (position) => markerPositions.push(position),
+        onViewModeChange: (is3D) => views.push(is3D),
+        onCompassActivationRequested: () => {
+            compassRequests.push(true);
+            return requestCompass();
+        },
+        shouldUseGpsHeading: () => !session.active,
+    });
+    camera.initManualCameraControl();
+    if (startIn3D) {
+        map.pitch = 55;
+        map.emit('pitch');
+    }
+    camera.setFollowing(true);
+
+    const dependencies = {
+        requestNavigation3DView: () => camera.setView(true),
+        get activeNavigationStation() { return station; },
+        get displayedStation() { return session.station; },
+        get navigationSessionId() { return session.id; },
+        navigationSession: {
+            getLastKnownPosition: () => initialPosition,
+            isFreshPosition: (fix) => fix !== null,
+        },
+        isNavigationStarted: () => session.active,
+        stationsMatch: (a, b) => a.id === b.id,
+        recenterOnUser: (_, fix) => camera.recenter(fix),
+        setUserFollowing: camera.setFollowing,
+    };
+    const restore = runInNewContext(`(${restoreCameraSource})`, dependencies);
+    return {
+        map, camera, compassRequests, views, session, markerPositions,
+        restore: () => restore(map, station, session.id),
+    };
+}
+
+test('la bascule manuelle garde les vues, le pitch et le bearing attendus', async () => {
+    const { map, camera, compassRequests, views, session } = setup();
+    session.active = false;
+
+    const to3D = camera.setView();
+    assert.deepEqual(map.moves[0], { pitch: 55, bearing: 90, duration: 700, essential: true });
+    map.endMovement();
+    assert.equal(await to3D, true);
+
+    const to2D = camera.setView();
+    assert.deepEqual(map.moves[1], { pitch: 0, bearing: 0, duration: 700, essential: true });
+    map.endMovement();
+    assert.equal(await to2D, true);
+    assert.deepEqual(views, [true, false]);
+    assert.equal(compassRequests.length, 1);
+    assert.equal(map.listenerCount('moveend'), 0);
+});
+
+for (const mode of ['pedestrian', 'bicycle']) {
+    test(`démarrage ${mode} en 2D et recentrage attendent leurs propres événements`, async () => {
+        const { map, camera, compassRequests, restore } = setup();
+        camera.beginNavigationPositionTracking(null, mode);
+        const preparation = restore();
+        let prepared = false;
+        preparation.then(() => { prepared = true; });
+
+        map.emit('moveend', {});
+        await new Promise(setImmediate);
+        assert.equal(map.moves.length, 1);
+        assert.equal(prepared, false);
+
+        map.endMovement(55 - Number.EPSILON * 32);
+        await new Promise(setImmediate);
+        assert.deepEqual(map.moves[1], { center: [2, 48], zoom: 17.5, pitch: 55, duration: 500, essential: true });
+
+        map.emit('moveend', {});
+        await new Promise(setImmediate);
+        assert.equal(prepared, false);
+        map.endMovement();
+        assert.equal(await preparation, true);
+        assert.equal(compassRequests.length, 0);
+        assert.equal(map.listenerCount('moveend'), 0);
+    });
+}
+
+test('démarrage en 3D sans position initiale ni transition à attendre', async () => {
+    const { map, camera, restore } = setup({ startIn3D: true, initialPosition: null });
+    assert.equal(await restore(), true);
+    assert.deepEqual(map.moves, []);
+    assert.equal(camera.isFollowing(), true);
+});
+
+test('une bascule manuelle vers la 2D déjà engagée garde la priorité au démarrage', async () => {
+    const { map, camera, restore } = setup({ startIn3D: true });
+    const manualView = camera.setView();
+    const preparation = restore();
+    assert.equal(map.moves.length, 1);
+
+    map.endMovement();
+    await manualView;
+    await new Promise(setImmediate);
+    assert.equal(map.moves[1].zoom, 17);
+    assert.equal(map.moves[1].pitch, 0);
+    map.endMovement();
+    assert.equal(await preparation, true);
+});
+
+test('un geste manuel pendant la bascule empêche la reprise automatique du suivi', async () => {
+    const { map, camera, restore } = setup();
+    const preparation = restore();
+    map.emit('touchstart');
+    map.stop();
+    assert.equal(await preparation, false);
+    assert.equal(camera.isFollowing(), false);
+    assert.equal(map.moves.length, 1);
+    assert.equal(map.listenerCount('moveend'), 0);
+});
+
+test('un arrêt ou une nouvelle station pendant la bascule invalident le recentrage', async () => {
+    for (const invalidate of [
+        (session) => { session.active = false; session.id++; },
+        (session) => { session.station = { id: 2 }; },
+    ]) {
+        const { map, compassRequests, session, restore } = setup();
+        const preparation = restore();
+        invalidate(session);
+        map.endMovement();
+        assert.equal(await preparation, false);
+        assert.equal(map.moves.length, 1);
+        assert.equal(compassRequests.length, 0);
+    }
+});
+
+test('deux demandes de 2D partagent la transition après une bascule 3D, sans attendre la boussole', async () => {
+    const { map, camera, compassRequests, session } = setup({
+        requestCompass: () => new Promise(() => {}),
+    });
+    session.active = false;
+    const to3D = camera.setView();
+    const first = camera.ensure2DView();
+    const second = camera.ensure2DView();
+    assert.equal(map.moves.length, 1);
+    map.endMovement();
+    assert.equal(await to3D, true);
+    await new Promise(setImmediate);
+    assert.equal(compassRequests.length, 1);
+    assert.equal(map.moves.length, 2);
+    map.endMovement();
+    await Promise.all([first, second]);
+    await camera.ensure2DView();
+    assert.equal(map.getPitch(), 0);
+    assert.equal(map.moves.length, 2);
+});
+
+test('un recentrage manuel remplace la bascule interrompue sans second recentrage automatique', async () => {
+    const { map, camera, restore } = setup();
+    const preparation = restore();
+    const manualRecenter = camera.recenter({ longitude: 3, latitude: 49 });
+
+    assert.equal(await preparation, false);
+    assert.equal(map.moves.length, 2);
+    assert.deepEqual(map.moves[1].center, [3, 49]);
+    map.endMovement();
+    await manualRecenter;
+    assert.equal(map.listenerCount('moveend'), 0);
+});
+
+function startInterpolation(t, { startIn3D, mode }) {
+    const frames = mockAnimationFrames(t);
+    const fixture = setup({ startIn3D });
+    const { camera } = fixture;
+    const initialFix = { ...fix(Date.now() - 3_000), heading: 90 };
+    const nextFix = {
+        ...initialFix,
+        timestamp: initialFix.timestamp + 1_000,
+        longitude: initialFix.longitude + 0.0001,
+    };
+    camera.beginNavigationPositionTracking(initialFix, mode);
+    frames.step(1_000);
+    assert.equal(camera.updateNavigationVisualPosition(nextFix, nextFix), true);
+    frames.step(1_100);
+    return { ...fixture, frames, nextFix };
+}
+
+for (const mode of ['pedestrian', 'bicycle']) {
+    for (const startIn3D of [false, true]) {
+        const change = startIn3D ? '3D vers 2D' : '2D vers 3D';
+        test(`la bascule ${change} conserve l’interpolation du marqueur en mode ${mode}`, async (t) => {
+            const { map, camera, markerPositions, frames, nextFix } =
+                startInterpolation(t, { startIn3D, mode });
+            const previousLongitude = markerPositions.at(-1).longitude;
+            const jumpsBeforeTransition = map.jumps.length;
+            const transition = camera.setView();
+
+            assert.equal(frames.pending, 1);
+            frames.step(1_200);
+            const longitudeDuringTransition = markerPositions.at(-1).longitude;
+            assert.ok(longitudeDuringTransition > previousLongitude);
+            assert.equal(map.moves.length, 1);
+
+            const incomingFix = {
+                ...nextFix,
+                timestamp: nextFix.timestamp + 200,
+                longitude: nextFix.longitude + 0.0001,
+            };
+            assert.equal(camera.updateNavigationVisualPosition(incomingFix, incomingFix), true);
+            assert.equal(frames.pending, 1);
+            frames.step(1_250);
+            assert.ok(markerPositions.at(-1).longitude > longitudeDuringTransition);
+            frames.step(1_800);
+            assert.equal(map.jumps.length, jumpsBeforeTransition);
+            assert.ok(map.movement);
+
+            map.endMovement();
+            assert.equal(await transition, true);
+            assert.equal(frames.pending, 1);
+            frames.step(1_817);
+            assert.equal(map.jumps.length, jumpsBeforeTransition + 1);
+            assert.deepEqual(map.jumps.at(-1).center, [
+                markerPositions.at(-1).longitude,
+                markerPositions.at(-1).latitude,
+            ]);
+            assert.equal(frames.pending, 0);
+        });
+    }
+}
+
+test('un geste qui interrompt la bascule laisse avancer le marqueur sans reprendre la caméra', async (t) => {
+    const { map, camera, markerPositions, frames } =
+        startInterpolation(t, { startIn3D: true, mode: 'bicycle' });
+    const transition = camera.setView();
+    frames.step(1_200);
+    const previousLongitude = markerPositions.at(-1).longitude;
+    const jumpsBeforeGesture = map.jumps.length;
+    map.emit('touchstart');
+    map.stop();
+
+    assert.equal(await transition, false);
+    assert.equal(frames.pending, 1);
+    frames.step(1_300);
+    assert.ok(markerPositions.at(-1).longitude > previousLongitude);
+    assert.equal(map.jumps.length, jumpsBeforeGesture);
+    assert.equal(camera.isFollowing(), false);
+});
+
+test('l’arrêt de navigation pendant une bascule ne relance pas le RAF du marqueur', async (t) => {
+    const { map, camera, session, markerPositions, frames } =
+        startInterpolation(t, { startIn3D: false, mode: 'bicycle' });
+    const transition = camera.setView();
+    frames.step(1_200);
+    assert.equal(frames.pending, 1);
+    const markerFrameCount = markerPositions.length;
+    const jumpsBeforeStop = map.jumps.length;
+    session.active = false;
+    camera.setFollowing(false);
+    camera.clearPendingPosition();
+    assert.equal(frames.pending, 0);
+
+    map.endMovement();
+    await transition;
+    frames.step(1_800);
+    assert.equal(markerPositions.length, markerFrameCount);
+    assert.equal(map.jumps.length, jumpsBeforeStop);
+    assert.equal(frames.pending, 0);
+});

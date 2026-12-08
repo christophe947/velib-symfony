@@ -75,16 +75,14 @@ class ViewModeControl {
         this.updateMode(false);
 
         this.button.addEventListener('click', () => {
-            this.toggleView();
+            this.cameraController.setView().catch((error) => {
+                console.error('La transition de vue a échoué :', error);
+            });
         });
 
         this.container.appendChild(this.button);
 
         return this.container;
-    }
-
-    toggleView() {
-        return this.cameraController.toggleView();
     }
 
     updateMode(is3D) {
@@ -122,6 +120,10 @@ export function showUserMarker(map, position) {
  */
 export async function ensure2DView() {
     await getCameraController()?.ensure2DView();
+}
+
+export function requestNavigation3DView() {
+    return getCameraController()?.setView(true) ?? false;
 }
 
 export async function presentWalkingRoute(
@@ -442,7 +444,7 @@ export function recenterOnUser(map, position) {
         return;
     }
 
-    getCameraController()?.recenter(position);
+    return getCameraController()?.recenter(position);
 }
 
 export function followUserPosition(map, position) {

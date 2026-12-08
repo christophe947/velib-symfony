@@ -21,6 +21,7 @@ import {
     showUserMarker,
     updateNavigationPosition,
     recenterOnUser,
+    requestNavigation3DView,
     clearNavigationMap,
     ensure2DView,
     presentRoute,
@@ -544,27 +545,10 @@ function handleRoutePlannerStateChange(selections, map) {
 
 }
 
-function waitForMapMovement(map) {
-    return new Promise((resolve) => {
-        if (!map.isMoving()) {
-            resolve();
-            return;
-        }
-
-        map.once('moveend', resolve);
-    });
-}
-
 async function restoreNavigationCamera(map, station, sessionId) {
-    const viewButton = map
-        .getContainer()
-        .querySelector('.map-view-button');
-
-    if (viewButton?.textContent.trim() === '3D') {
-        viewButton.click();
+    if (!(await requestNavigation3DView())) {
+        return false;
     }
-
-    await waitForMapMovement(map);
 
     const hasCurrentTarget = station
         ? stationsMatch(activeNavigationStation, station) &&
@@ -582,8 +566,7 @@ async function restoreNavigationCamera(map, station, sessionId) {
     const lastKnownPosition = navigationSession.getLastKnownPosition();
 
     if (navigationSession.isFreshPosition(lastKnownPosition)) {
-        recenterOnUser(map, lastKnownPosition);
-        await waitForMapMovement(map);
+        await recenterOnUser(map, lastKnownPosition);
     } else {
         // Le prochain relevé GPS reprendra le suivi sans recentrer sur une position périmée.
         setUserFollowing(true);
