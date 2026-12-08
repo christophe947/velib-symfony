@@ -806,7 +806,6 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
             return;
         }
 
-        routeStep = 'gps-marker';
         rememberUserGpsPosition(map, userPosition);
 
         routeStep = 'routing';
@@ -853,15 +852,7 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
         }
 
         if (routeSummary && paneController.isAvailable()) {
-            const content = element.querySelector('.station-panel-content');
-
-            paneController.present({ animate: true });
-
-            if (content) {
-                paneController.updateMiddleHeight(
-                    content.getBoundingClientRect().height,
-                );
-            }
+            presentStationPanel(true);
         }
     } catch (error) {
         console.error('Impossible de calculer l’itinéraire :', error);
@@ -908,15 +899,7 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
             }
 
             if (paneController.isAvailable()) {
-                const content = element.querySelector('.station-panel-content');
-
-                paneController.present({ animate: true });
-
-                if (content) {
-                    paneController.updateMiddleHeight(
-                        content.getBoundingClientRect().height,
-                    );
-                }
+                presentStationPanel(true);
             }
         }
     } finally {
@@ -931,8 +914,7 @@ function startJoinNavigation(map, styleReady, startButton) {
         element.hidden ||
         startButton.hidden ||
         startButton.disabled ||
-        startButton !== element.querySelector('.station-panel-join-start') ||
-        element.querySelector('.station-panel-join-option[aria-busy="true"]')
+        startButton !== element.querySelector('.station-panel-join-start')
     ) {
         return;
     }
@@ -953,7 +935,7 @@ function startJoinNavigation(map, styleReady, startButton) {
 
     return startNavigationSession(map, sessionId, {
         station,
-        route: { type: segment.mode, segments: [segment] },
+        route: { segments: [segment] },
         // Le planificateur peut avoir remplacé le tracé ou le marqueur.
         routeAlreadyDisplayed: plannerRequestId === routePreviewRequestId,
         summary: {
@@ -2649,7 +2631,7 @@ function updateStationPanelDestinationStatus(station) {
     }
 }
 
-async function presentStationPanel(shouldPresentPane) {
+function presentStationPanel(shouldPresentPane) {
     if (!paneController.isAvailable()) {
         paneElement.classList.add('is-open');
         return;
@@ -2661,7 +2643,7 @@ async function presentStationPanel(shouldPresentPane) {
         if (content) {
             const middleHeight = content.getBoundingClientRect().height;
 
-            await paneController.updateMiddleHeight(middleHeight, false);
+            return paneController.updateMiddleHeight(middleHeight, false);
         }
 
         return;

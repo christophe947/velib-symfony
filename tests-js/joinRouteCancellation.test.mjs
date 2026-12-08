@@ -18,12 +18,12 @@ function fromSource(source, start, end) {
 
 const functions = [
     fromSource(panelSource, 'function cancelPlannerCalculation(', 'function waitForAbortableResult('),
-    fromSource(panelSource, 'function updateRouteSummary(', 'function recalculateStationPanelMiddleHeight('),
+    fromSource(panelSource, 'function updateRouteSummary(', 'function renderActiveNavigationControls('),
     fromSource(panelSource, 'async function calculateJoinRoute(', 'function resumeNavigation('),
     fromSource(panelSource, 'async function startNavigationSession(', 'export function initStationPanel('),
     fromSource(panelSource, 'function showRoutePlanner(', 'async function calculatePlannerRoute('),
     fromSource(panelSource, 'function stopNavigation(', 'function isCurrentDestinationChange('),
-    fromSource(panelSource, 'async function updateStationPanel('),
+    fromSource(panelSource, 'async function updateStationPanelBottomHeight('),
     fromSource(mapSource, 'async function presentRoute(', 'class RecenterControl'),
 ].join('\n');
 
@@ -41,9 +41,10 @@ function deferred() {
     return { promise, resolve, reject };
 }
 
-function setup(waitAt, mode = 'bicycle', plannerPreview = null) {
+function setup(waitAt, mode = 'bicycle', plannerPreview = null, mobile = false) {
     const effects = [];
     const calls = [];
+    const paneCalls = [];
     const installedRoutes = [];
     const watches = new Set();
     const camera = { view: '3D', following: true };
@@ -75,6 +76,9 @@ function setup(waitAt, mode = 'bicycle', plannerPreview = null) {
             removeAttribute(name) { delete this[name]; },
         }));
         return {
+            '.station-panel-content': {
+                getBoundingClientRect() { paneCalls.push('mesure'); return { height: 340 }; },
+            },
             '.station-panel-join-option': choices,
             '.station-panel-join-options': { hidden: false },
             '.station-panel-join-start': { hidden: true, dataset: {} },
@@ -138,16 +142,24 @@ function setup(waitAt, mode = 'bicycle', plannerPreview = null) {
         joinRoutePreview: null, pendingDestinationChange: null, currentMode: 'bikes',
         activeNavigationStation: null, activeNavigationRouteSummary: null, destinationChangeError: null,
         multimodalNavigationMessage: '', multimodalNavigationMessageIsError: false,
-        paneController: { isAvailable: () => false, isManuallyAtBottom: () => false },
+        paneElement: { classList: { add() {} } },
+        paneController: {
+            isAvailable: () => mobile,
+            isManuallyAtBottom: () => false,
+            present: ({ animate }) => paneCalls.push(['présenter', animate]),
+            async updateMiddleHeight(height, movePane = true) {
+                paneCalls.push(['middle', height, movePane]);
+            },
+        },
         isNavigationStarted, isNavigationFlowActive: isNavigationStarted,
         isPlannerNavigationActive: () => false, isMultimodalJourneyInProgress: () => false,
         isValidPlannerRoute: () => Boolean(plannerPreview),
         renderPlannerPreview() {}, renderActiveNavigationControls() {},
         restoreNavigationCamera: () => pauseAt('caméra de navigation'),
-        scheduleNavigationPaneCollapse() {}, recalculateStationPanelMiddleHeight() {},
+        scheduleNavigationPaneCollapse() {},
         getStationPanelNavigationState: () => ({}), getStationWithLatestAvailability: (value) => value,
-        renderStationPanel: () => '', updateStationPanelDestinationStatus() {},
-        clearNavigationPaneCollapseTimeout() {}, initModeSelector() {}, presentStationPanel() {},
+        renderStationPanel: () => '',
+        clearNavigationPaneCollapseTimeout() {}, initModeSelector() {},
         ensure2DView: async () => {
             calls.push('transition 2D');
             await pauseAt('transition 2D');
@@ -194,7 +206,7 @@ function setup(waitAt, mode = 'bicycle', plannerPreview = null) {
 
     const choiceFor = (routeMode) => controls['.station-panel-join-option'].find((choice) => choice.dataset.routeMode === routeMode);
     return {
-        effects, calls, camera, element, plannerElement, pauseNext, installedRoutes, watches, ...initialPause,
+        effects, calls, camera, element, plannerElement, paneCalls, pauseNext, installedRoutes, watches, ...initialPause,
         openPlanner: () => panel.showRoutePlanner(false, map),
         closePlanner: () => panel.closeRoutePlanner(false),
         selectAnotherStation: () => {
@@ -363,6 +375,23 @@ for (const mode of ['pedestrian', 'bicycle']) {
         assert.equal(scenario.watches.size, 1);
     });
 }
+
+test('sur mobile, succès et erreur présentent le panneau et le changement de mode conserve le breakpoint', async () => {
+    const scenario = setup(undefined, 'bicycle', null, true);
+    const presentation = [['présenter', true], 'mesure', ['middle', 340, true]];
+    await scenario.start();
+    assert.deepEqual(scenario.paneCalls.splice(0), presentation);
+
+    scenario.toggleMode();
+    assert.deepEqual(scenario.paneCalls.splice(0), ['mesure', ['middle', 340, false]]);
+
+    const routing = scenario.pauseNext('Valhalla');
+    const replacement = scenario.start('pedestrian');
+    await routing.waiting;
+    routing.reject(new Error('Valhalla indisponible'));
+    await replacement;
+    assert.deepEqual(scenario.paneCalls, presentation);
+});
 
 test('un changement de mode réussi remplace l’aperçu utilisé au démarrage', async () => {
     const scenario = setup();

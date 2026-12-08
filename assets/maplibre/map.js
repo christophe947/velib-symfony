@@ -43,7 +43,6 @@ export {
     drawNavigationRouteSegments,
     drawRoutePreview,
     drawRoutePreviewSegments,
-    fitWalkingRoute,
     showDestinationMarker,
     setActiveNavigationRouteSegmentLayer as setActiveNavigationRouteSegment,
     updateWalkingRoute,
@@ -120,20 +119,12 @@ export function showUserMarker(map, position) {
  * Garantit que la carte est en vue 2D.
  * Attend la fin de la transition si un changement est nécessaire.
  */
-export async function ensure2DView() {
+async function ensure2DView() {
     await getCameraController()?.ensure2DView();
 }
 
 export function requestNavigation3DView() {
     return getCameraController()?.setView(true) ?? false;
-}
-
-export async function presentWalkingRoute(
-    map,
-    segment,
-    { layer, isCurrent },
-) {
-    return presentRoute(map, segment, { layer, isCurrent });
 }
 
 export async function presentRoute(map, route, { layer, isCurrent }) {
