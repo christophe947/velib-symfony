@@ -131,12 +131,131 @@ test('does not publish rejected stale or off-route GPS fixes', () => {
     assert.equal(events[0].position.longitude, 0.0005);
 });
 
+for (const [mode, speedLimit, nextLongitude] of [
+    ['pedestrian', 3, 0.0004],
+    ['bicycle', 10, 0.00055],
+]) {
+    test(`rejects a late ${mode} fix after a newer off-route fix and preserves plausible progress`, () => {
+        const events = [];
+        const drawn = [];
+        const targets = [];
+        const engine = createNavigationEngine({
+            updateNavigationPosition: (raw, target) => targets.push({ raw, target }),
+            updateWalkingRoute: (coordinates) => drawn.push(coordinates),
+            updateRouteSummary() {},
+        });
+        engine.subscribeToProgress((event) => events.push(event));
+        engine.setNavigationRoute(routeCoordinates(), { longitude: 0.001, latitude: 0 }, mode);
+        const start = Date.now() - 6000;
+
+        engine.updateNavigationProgress(gpsPosition(0.0002, start));
+        const outside = { ...gpsPosition(0.00025, start + 2000), latitude: 0.001 };
+        engine.updateNavigationProgress(outside);
+        engine.updateNavigationProgress(gpsPosition(0.00025, start + 1000));
+
+        assert.deepEqual(events.map(({ position }) => position.timestamp), [start]);
+        assert.equal(drawn.length, 1);
+        assert.equal(targets.length, 2);
+        assert.equal(targets.at(-1).target, outside);
+
+        // The plausible advance uses the time since the last accepted progress.
+        engine.updateNavigationProgress(gpsPosition(nextLongitude, start + 3000));
+        assert.equal(events.length, 2);
+        assert.ok(Math.abs(drawn.at(-1)[0][0] - nextLongitude) < 1e-8);
+
+        engine.updateNavigationProgress(gpsPosition(nextLongitude - 0.00004, start + 4000));
+        assert.equal(events.length, 3);
+        assert.equal(events[2].distanceRemaining, events[1].distanceRemaining);
+
+        engine.updateNavigationProgress(gpsPosition(nextLongitude + 0.00025, start + 5000));
+        assert.equal(events.length, 4);
+        const advance = events[2].distanceRemaining - events[3].distanceRemaining;
+        assert.ok(Math.abs(advance - (speedLimit + 15)) < 0.001);
+    });
+}
+
+test('skips geometry for obsolete, duplicate, stale and invalid GPS fixes', () => {
+    let vertexReads = 0;
+    const coordinates = new Proxy(routeCoordinates(), {
+        get(vertices, key, receiver) {
+            if (key === '0' || key === '1') vertexReads++;
+            return Reflect.get(vertices, key, receiver);
+        },
+    });
+    const events = [];
+    const engine = createEngine((event) => events.push(event));
+    engine.setNavigationRoute(coordinates, { longitude: 0.001, latitude: 0 });
+    const now = Date.now();
+    const start = now - 4000;
+    engine.updateNavigationProgress(gpsPosition(0.0002, start));
+    assert.equal(events.length, 1);
+    assert.ok(vertexReads > 0);
+
+    vertexReads = 0;
+    const next = gpsPosition(0.00025, start + 1000);
+    for (const fix of [
+        gpsPosition(0.00023, start),
+        gpsPosition(0.00023, start - 500),
+        gpsPosition(0.00023, now - 11_000),
+        gpsPosition(0.00023, now + 60_000),
+        gpsPosition(0.00023, NaN),
+        { ...next, latitude: 91 },
+        null,
+    ]) {
+        engine.updateNavigationProgress(fix);
+    }
+
+    assert.equal(vertexReads, 0);
+    assert.equal(events.length, 1);
+    engine.updateNavigationProgress(next);
+    assert.ok(vertexReads > 0);
+    assert.deepEqual(events.at(-1).position, next);
+    assert.equal(events.length, 2);
+});
+
+test('off-route evidence ignores duplicate or late fixes and resets after stale or invalid fixes', async (t) => {
+    const fetch = t.mock.method(globalThis, 'fetch', async () => ({ ok: false, status: 503 }));
+    t.mock.method(console, 'log', () => {});
+    t.mock.method(console, 'warn', () => {});
+    t.mock.method(console, 'error', () => {});
+
+    const engine = createEngine();
+    engine.setNavigationRoute(routeCoordinates(), { longitude: 0.001, latitude: 0 });
+    const now = Date.now();
+    const start = now - 8000;
+    const outside = (offset) => ({
+        ...gpsPosition(0.0002, start + offset),
+        latitude: 0.001,
+    });
+    const send = (...offsets) => offsets.forEach((offset) => engine.updateNavigationProgress(outside(offset)));
+
+    send(0, 550);
+    send(550, 100);
+    assert.equal(fetch.mock.callCount(), 0);
+    engine.updateNavigationProgress(gpsPosition(0.0002, now - 11_000));
+    send(1100, 1650);
+    assert.equal(fetch.mock.callCount(), 0);
+    engine.updateNavigationProgress({ ...outside(2200), longitude: 181 });
+    send(2200, 2750, 2900);
+    assert.equal(fetch.mock.callCount(), 0);
+    send(3300);
+    assert.equal(fetch.mock.callCount(), 1);
+
+    await new Promise(setImmediate);
+    send(3850, 4400);
+    engine.updateNavigationProgress(gpsPosition(0.0002, start + 4200));
+    send(4950);
+    assert.equal(fetch.mock.callCount(), 2);
+    await new Promise(setImmediate);
+});
+
 test('route replacement advances the event generation and old timestamps emit nothing', () => {
     const events = [];
     const engine = createEngine((event) => events.push(event));
     const destinationA = { longitude: 0.001, latitude: 0 };
     engine.setNavigationRoute(routeCoordinates(), destinationA, 'pedestrian');
-    engine.updateNavigationProgress(gpsPosition(0.0003));
+    const firstTime = Date.now() - 1000;
+    engine.updateNavigationProgress(gpsPosition(0.0003, firstTime));
     const oldGeneration = events[0].routeGeneration;
 
     const replacementId = engine.beginRouteReplacement();
@@ -151,9 +270,11 @@ test('route replacement advances the event generation and old timestamps emit no
         true,
     );
     engine.updateNavigationProgress(gpsPosition(0.0015, Date.now() - 11_000));
+    engine.updateNavigationProgress(gpsPosition(0.0015, firstTime - 100));
+    engine.updateNavigationProgress(gpsPosition(0.0015, firstTime));
     assert.equal(events.length, 1);
 
-    engine.updateNavigationProgress(gpsPosition(0.0015));
+    engine.updateNavigationProgress(gpsPosition(0.0015, firstTime + 500));
     assert.equal(events.length, 2);
     assert.equal(events[1].mode, 'bicycle');
     assert.deepEqual(events[1].destination, { longitude: 0.002, latitude: 0 });
@@ -223,8 +344,12 @@ test('recalculation retains the event contract for the newly installed route', a
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     const generationBeforeRecalculation = events[0].routeGeneration;
-    engine.updateNavigationProgress(gpsPosition(0.0105, Date.now()));
+    assert.equal(events.length, 1);
+    engine.updateNavigationProgress(gpsPosition(0.0105, firstTime + 1600));
+    assert.equal(events.length, 1);
+    engine.updateNavigationProgress(gpsPosition(0.0105, firstTime + 1800));
 
+    assert.equal(events.length, 2);
     assert.equal(events.at(-1).mode, 'pedestrian');
     assert.ok(events.at(-1).routeGeneration > generationBeforeRecalculation);
     assert.deepEqual(events.at(-1).destination, {
@@ -449,7 +574,7 @@ test('multimodal arrival detection resumes on the real engine after successful r
 
     assert.equal(await controller.start(plan), true);
     const initialGeneration = engine.getRouteGeneration();
-    const initialTimestamp = Date.now() - 2200;
+    const initialTimestamp = Date.now() - 5000;
     engine.updateNavigationProgress(gpsPosition(0.0005, initialTimestamp));
     assert.equal(controller.getState().phase, 'navigating');
 
@@ -475,7 +600,7 @@ test('multimodal arrival detection resumes on the real engine after successful r
     });
     assert.equal(controller.getState().phase, 'navigating');
 
-    const arrivalTimestamp = Date.now() - 1800;
+    const arrivalTimestamp = initialTimestamp + 2200;
     for (let index = 0; index < 3; index++) {
         engine.updateNavigationProgress(
             gpsPosition(0.01002 + index * 0.00002, arrivalTimestamp + index * 600),
@@ -701,8 +826,13 @@ test('confirms pickup before the first GPS fix, orients bicycle navigation and c
     assert.equal(oneShotRequests, 0);
 
     const bicycleStartCalls = { ...calls };
+    const progress = [];
+    engine.subscribeToProgress((event) => progress.push(event));
     const firstFix = { ...gpsPosition(0.0012, Date.now() - 1500), speed: 5, heading: 90 };
     onFix(firstFix);
+    assert.equal(progress.length, 1);
+    assert.equal(progress[0].mode, 'bicycle');
+    assert.equal(progress[0].routeGeneration, engine.getRouteGeneration());
     assert.equal(markers.length, 1);
     const [marker] = markers;
     assert.equal(marker.element.classList.contains('is-bicycle-navigation'), true);

@@ -19,7 +19,8 @@ export function createNavigationEngine(effects) {
     let lastRouteProgressIndex = 0;
     let lastAcceptedRouteProgress = 0;
     let lastAcceptedProgressTimestamp = null;
-    let lastCameraGpsTimestamp = null;
+    // Horloge des fixes valides reçus pendant la session, y compris hors itinéraire.
+    let lastProcessedGpsTimestamp = null;
     let navigationDestination = null;
     let currentRouteMode = null;
 
@@ -37,7 +38,6 @@ export function createNavigationEngine(effects) {
     const MIN_OFF_ROUTE_CONFIRMATION_INTERVAL_MS = 500;
 
     let consecutiveOffRoutePositions = 0;
-    let lastProcessedGpsTimestamp = null;
     let lastOffRouteConfirmationTimestamp = null;
 
     const MAX_PLAUSIBLE_SPEED_METERS_PER_SECOND = {
@@ -90,7 +90,6 @@ export function createNavigationEngine(effects) {
         routeGeneration++;
         resetOffRouteConfirmations();
         lastProcessedGpsTimestamp = null;
-        lastCameraGpsTimestamp = null;
     }
 
     function getNavigationMode() {
@@ -197,8 +196,6 @@ export function createNavigationEngine(effects) {
         currentRouteMode = mode;
         routeGeneration++;
         resetOffRouteConfirmations();
-        lastProcessedGpsTimestamp = null;
-        lastCameraGpsTimestamp = null;
         isRecalculatingRoute = false;
         isReplacingRoute = false;
         navigationSessionId++;
@@ -305,48 +302,38 @@ export function createNavigationEngine(effects) {
             return;
         }
 
-        const timestamp = position.timestamp;
+        const timestamp = position?.timestamp;
         const age = Date.now() - timestamp;
-        const hasValidTimestamp =
-            Number.isFinite(timestamp) && timestamp > 0;
         const hasFreshTimestamp =
-            hasValidTimestamp &&
+            Number.isFinite(timestamp) &&
+            timestamp > 0 &&
             age >= 0 &&
             age <= MAX_GPS_FIX_AGE_MS;
-        const isFreshAndDistinct =
-            hasFreshTimestamp &&
-            (lastProcessedGpsTimestamp === null ||
-                timestamp > lastProcessedGpsTimestamp);
-        const isNewCameraFix =
-            hasFreshTimestamp &&
-            (lastCameraGpsTimestamp === null ||
-                timestamp > lastCameraGpsTimestamp);
 
-        if (hasFreshTimestamp && isNewCameraFix) {
-            // L'horloge caméra avance même si précision/projection rejettent le fix.
-            lastCameraGpsTimestamp = timestamp;
-        }
-
-        const hasValidCoordinates =
-            Number.isFinite(position.longitude) &&
-            position.longitude >= -180 &&
-            position.longitude <= 180 &&
-            Number.isFinite(position.latitude) &&
-            position.latitude >= -90 &&
-            position.latitude <= 90;
-
-        if (!hasValidCoordinates) {
+        if (
+            !hasFreshTimestamp ||
+            !Number.isFinite(position.longitude) ||
+            position.longitude < -180 ||
+            position.longitude > 180 ||
+            !Number.isFinite(position.latitude) ||
+            position.latitude < -90 ||
+            position.latitude > 90
+        ) {
             resetOffRouteConfirmations();
             return;
         }
 
+        if (
+            lastProcessedGpsTimestamp !== null &&
+            timestamp <= lastProcessedGpsTimestamp
+        ) {
+            return;
+        }
+        lastProcessedGpsTimestamp = timestamp;
+
         let closestRouteDistance = Infinity;
         let closestProgressCandidate = null;
 
-        const isDistinctProgressFix =
-            hasFreshTimestamp &&
-            (lastAcceptedProgressTimestamp === null ||
-                timestamp > lastAcceptedProgressTimestamp);
         const elapsedSeconds =
             lastAcceptedProgressTimestamp === null
                 ? 0
@@ -384,13 +371,12 @@ export function createNavigationEngine(effects) {
                 start,
                 end,
             );
-
             closestRouteDistance = Math.min(
                 closestRouteDistance,
                 routeProjection.distance,
             );
 
-            if (!isDistinctProgressFix || segmentLength === 0) {
+            if (segmentLength === 0) {
                 continue;
             }
 
@@ -444,78 +430,46 @@ export function createNavigationEngine(effects) {
             }
         }
 
-        // Seules les mesures GPS fraîches, uniques et suffisamment précises
-        // peuvent confirmer une sortie d'itinéraire.
-        if (!hasValidTimestamp || age < 0) {
-            resetOffRouteConfirmations();
-        } else if (age > MAX_GPS_FIX_AGE_MS) {
-            resetOffRouteConfirmations();
-        } else if (isFreshAndDistinct) {
-            lastProcessedGpsTimestamp = timestamp;
+        const accuracy = position.accuracy;
+        const hasValidAccuracy = Number.isFinite(accuracy) && accuracy >= 0;
 
-            const accuracy = position.accuracy;
-            const hasValidAccuracy =
-                Number.isFinite(accuracy) && accuracy >= 0;
-
-            if (!hasValidAccuracy) {
-                resetOffRouteConfirmations();
-            } else {
-                const reliableOffRouteThreshold =
-                    OFF_ROUTE_THRESHOLD + accuracy;
-
-                if (closestRouteDistance > reliableOffRouteThreshold) {
-                    if (
-                        lastOffRouteConfirmationTimestamp !== null &&
-                        timestamp - lastOffRouteConfirmationTimestamp >
-                            MAX_GPS_FIX_AGE_MS
-                    ) {
-                        resetOffRouteConfirmations();
-                    }
-
-                    const timeSinceLastConfirmation =
-                        lastOffRouteConfirmationTimestamp === null
-                            ? null
-                            : timestamp - lastOffRouteConfirmationTimestamp;
-
-                    if (
-                        timeSinceLastConfirmation === null ||
-                        timeSinceLastConfirmation >=
-                            MIN_OFF_ROUTE_CONFIRMATION_INTERVAL_MS
-                    ) {
-                        consecutiveOffRoutePositions++;
-                        lastOffRouteConfirmationTimestamp = timestamp;
-
-                        console.log(
-                            `Écart à l'itinéraire : ${Math.round(closestRouteDistance)} m`,
-                            `(${consecutiveOffRoutePositions}/${OFF_ROUTE_CONFIRMATIONS})`,
-                        );
-
-                        if (
-                            consecutiveOffRoutePositions >=
-                            OFF_ROUTE_CONFIRMATIONS
-                        ) {
-                            console.warn('Sortie d’itinéraire confirmée.');
-
-                            // Évite de compter indéfiniment les positions
-                            // pendant que le recalcul est en cours.
-                            resetOffRouteConfirmations();
-
-                            recalculateNavigationRoute(position);
-                        }
-                    }
-
-                    // Une position hors itinéraire ne doit pas
-                    // faire avancer artificiellement la progression.
-                    if (isNewCameraFix) {
-                        updateNavigationPosition(position, position);
-                    }
-                    return;
-                }
-
-                // Une mesure fiable revenue dans la marge remet la série à zéro.
+        if (
+            hasValidAccuracy &&
+            closestRouteDistance > OFF_ROUTE_THRESHOLD + accuracy
+        ) {
+            if (
+                lastOffRouteConfirmationTimestamp !== null &&
+                timestamp - lastOffRouteConfirmationTimestamp > MAX_GPS_FIX_AGE_MS
+            ) {
                 resetOffRouteConfirmations();
             }
+
+            if (
+                lastOffRouteConfirmationTimestamp === null ||
+                timestamp - lastOffRouteConfirmationTimestamp >=
+                    MIN_OFF_ROUTE_CONFIRMATION_INTERVAL_MS
+            ) {
+                consecutiveOffRoutePositions++;
+                lastOffRouteConfirmationTimestamp = timestamp;
+
+                console.log(
+                    `Écart à l'itinéraire : ${Math.round(closestRouteDistance)} m`,
+                    `(${consecutiveOffRoutePositions}/${OFF_ROUTE_CONFIRMATIONS})`,
+                );
+
+                if (consecutiveOffRoutePositions >= OFF_ROUTE_CONFIRMATIONS) {
+                    console.warn('Sortie d’itinéraire confirmée.');
+                    resetOffRouteConfirmations();
+                    recalculateNavigationRoute(position);
+                }
+            }
+
+            updateNavigationPosition(position, position);
+            return;
         }
+
+        // Une précision invalide ou un retour dans la marge interrompt la série.
+        resetOffRouteConfirmations();
 
         // Conserve le comportement existant : une position au-delà de 30 m
         // ne fait pas avancer la progression si elle ne peut pas confirmer
@@ -524,9 +478,7 @@ export function createNavigationEngine(effects) {
             !closestProgressCandidate ||
             closestProgressCandidate.distance > OFF_ROUTE_THRESHOLD
         ) {
-            if (isNewCameraFix) {
-                updateNavigationPosition(position, position);
-            }
+            updateNavigationPosition(position, position);
             return;
         }
 
@@ -556,12 +508,8 @@ export function createNavigationEngine(effects) {
             updateWalkingRoute(remainingCoordinates, currentRouteMode);
         }
 
-        const accuracy = position.accuracy;
-        const hasValidAccuracy =
-            Number.isFinite(accuracy) && accuracy >= 0;
         const maxSnapDistance = Math.min(20, Math.max(8, accuracy));
         const canDisplayProjection =
-            isFreshAndDistinct &&
             hasValidAccuracy &&
             accuracy <= 25 &&
             closestProgressCandidate.distance <= maxSnapDistance &&
@@ -574,9 +522,7 @@ export function createNavigationEngine(effects) {
               }
             : position;
 
-        if (isNewCameraFix) {
-            updateNavigationPosition(position, displayedPosition);
-        }
+        updateNavigationPosition(position, displayedPosition);
 
         // Le diagnostic peut exposer l'observateur uniquement sur un tronçon vélo.
         const onProgress = effects.onProgress;
@@ -625,14 +571,13 @@ export function createNavigationEngine(effects) {
         lastRouteProgressIndex = 0;
         lastAcceptedRouteProgress = 0;
         lastAcceptedProgressTimestamp = null;
-        lastCameraGpsTimestamp = null;
+        lastProcessedGpsTimestamp = null;
         navigationDestination = null;
         currentRouteMode = null;
         routeGeneration++;
         isRecalculatingRoute = false;
         isReplacingRoute = false;
         resetOffRouteConfirmations();
-        lastProcessedGpsTimestamp = null;
 
         console.log('🛑 Traitements de navigation arrêtés.');
     }
