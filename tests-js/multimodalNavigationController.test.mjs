@@ -80,8 +80,8 @@ function createHarness({ activateResults = [], activationGate = null, startupGat
     };
     const navigationSession = {
         isActive: () => active,
-        async start({ route, onRouteReady }) {
-            sessionEvents.push({ type: 'start', route });
+        async start({ route, onRouteReady, shouldFollowOnStart }) {
+            sessionEvents.push({ type: 'start', route, following: shouldFollowOnStart?.() });
             active = true;
             mode = route.segments[0].mode;
             routeGeneration++;
@@ -343,14 +343,19 @@ test('an omitted pickup walking leg still requires pickup confirmation at a sele
         ],
     };
 
-    assert.equal(await harness.controller.start(plan), true);
+    let cameraFollowing = true;
+    assert.equal(await harness.controller.start(plan, {
+        shouldFollowOnStart: () => cameraFollowing,
+    }), true);
     assert.equal(harness.sessionEvents.length, 0);
     assert.equal(harness.controller.getState().phase, 'awaiting-pickup-confirmation');
     assert.equal(harness.events[0].type, 'pickup-reached');
     assert.equal(harness.events[0].stationId, pickup.id);
 
+    cameraFollowing = false;
     assert.equal(await harness.controller.confirmPickup(), true);
     assert.equal(harness.sessionEvents[0].type, 'start');
+    assert.equal(harness.sessionEvents[0].following, false);
     assert.equal(harness.currentMode(), 'bicycle');
 });
 

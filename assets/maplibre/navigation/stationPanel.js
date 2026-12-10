@@ -1088,22 +1088,11 @@ function showNavigationDestinationMarker(map, destination) {
 async function startNavigationSession(
     map,
     sessionId,
-    {
-        station,
-        route,
-        routeAlreadyDisplayed,
-        summary,
-        shouldFollowOnStart,
-    },
+    { station, route, routeAlreadyDisplayed, summary },
 ) {
-    if (navigationSession.isActive()) {
-        return false;
-    }
-
     const started = await navigationSession.start({
         route,
         routeAlreadyDisplayed,
-        shouldFollowOnStart,
         isCurrent: () => sessionId === navigationSessionId,
         onActivating: () => {
             activeNavigationStation = station;
@@ -1132,17 +1121,6 @@ async function startNavigationSession(
 
     if (started && station && stationsMatch(displayedStation, station)) {
         scheduleNavigationPaneCollapse(station, sessionId);
-    } else if (
-        started &&
-        !station &&
-        isPlannerNavigationActive() &&
-        isRoutePlannerOpen &&
-        isRoutePreviewOpen
-    ) {
-        renderPlannerPreview(true);
-        routePreviewElement.hidden = false;
-        plannerElement.hidden = true;
-        element.hidden = true;
     }
 
     return started;
@@ -1215,7 +1193,7 @@ export function initStationPanel(
         compass: {
             stop: stopCompass,
             activate: (canControlCamera, onError, canActivate) =>
-                activateCompass(map, undefined, onError, canControlCamera, canActivate),
+                activateCompass(map, onError, canControlCamera, canActivate),
             reactivateIfEligible: () => reactivateCompassIfEligible(map),
         },
         wakeLock: screenWakeLock,
@@ -2033,10 +2011,6 @@ async function startPlannerNavigation(map, styleReady) {
     const isMultimodal = route.type === 'multimodal';
     const firstSegment = route.segments[0];
     const requestId = ++routePreviewRequestId;
-    // L’aperçu a déjà suspendu le suivi avant le clic.
-    const cameraInteractionId = getCameraInteractionId();
-    const shouldFollowOnStart = () =>
-        cameraInteractionId === getCameraInteractionId() || isUserFollowing();
     const startButton = routePreviewElement.querySelector(
         '.route-preview-start',
     );
@@ -2065,10 +2039,13 @@ async function startPlannerNavigation(map, styleReady) {
         };
 
         if (isMultimodal) {
+            // Une confirmation de prise peut précéder l’activation du suivi.
+            const cameraInteractionId = getCameraInteractionId();
             multimodalJourneyPlan = route;
             ensureMultimodalNavigationSubscription(map);
             const started = await multimodalNavigationController.start(route, {
-                shouldFollowOnStart,
+                shouldFollowOnStart: () =>
+                    cameraInteractionId === getCameraInteractionId() || isUserFollowing(),
                 isCurrent: () =>
                     routePreviewData === route &&
                     navigationSessionId === sessionId &&
@@ -2094,7 +2071,6 @@ async function startPlannerNavigation(map, styleReady) {
                 station: null,
                 route,
                 summary,
-                shouldFollowOnStart,
             });
         }
     } catch (error) {

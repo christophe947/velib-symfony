@@ -187,6 +187,7 @@ async function createPlannerHarness(t, { canUseCompass = false } = {}) {
     const button = {};
     const readings = [];
     const installedRoutes = [];
+    const previewRenders = [];
     let watchCount = 0;
     let clearedWatchCount = 0;
     let cameraInteractionId = 0;
@@ -212,7 +213,7 @@ async function createPlannerHarness(t, { canUseCompass = false } = {}) {
         },
         compass: {
             activate: (canControl, onError, canActivate) =>
-                panel.activateCompass(map, undefined, onError, canControl, canActivate),
+                panel.activateCompass(map, onError, canControl, canActivate),
             stop: compass.stopCompass,
             reactivateIfEligible: noop,
         },
@@ -231,7 +232,8 @@ async function createPlannerHarness(t, { canUseCompass = false } = {}) {
         multimodalNavigationMessage: '', multimodalNavigationMessageIsError: false,
         isNavigationStarted, isNavigationFlowActive: isNavigationStarted, isPlannerNavigationActive: isNavigationStarted,
         isValidPlannerPreview: () => true, isValidPlannerRoute: () => true,
-        renderPlannerPreview: noop, setPlannerPreviewMessage: noop, drawRoutePreview: noop,
+        renderPlannerPreview: (active) => previewRenders.push(active),
+        setPlannerPreviewMessage: noop, drawRoutePreview: noop,
         getCameraController: () => ({ canUseCompass: () => canUseCompass }),
         getCameraInteractionId: () => cameraInteractionId,
         isUserFollowing: () => isFollowing,
@@ -242,7 +244,7 @@ async function createPlannerHarness(t, { canUseCompass = false } = {}) {
     });
     const map = {};
     return {
-        ...compass, route, readings, installedRoutes, navigationSession,
+        ...compass, route, readings, installedRoutes, navigationSession, previewRenders,
         get watchCount() { return watchCount; },
         get clearedWatchCount() { return clearedWatchCount; },
         get isFollowing() { return isFollowing; },
@@ -372,6 +374,26 @@ test('un planificateur piéton sans capteur démarre quand même le watch', asyn
     await planner.start();
     assert.equal(planner.permissions.length, 0);
     assert.equal(planner.watchCount, 1);
+    planner.assertListeners(0);
+});
+
+test('le planificateur piéton affiche la navigation active une seule fois pendant le démarrage', async (t) => {
+    const planner = await createPlannerHarness(t);
+    let finishCamera;
+    planner.setCameraPreparation(() => new Promise((resolve) => {
+        finishCamera = resolve;
+    }));
+
+    const start = planner.start();
+    assert.equal(planner.watchCount, 1);
+    assert.deepEqual(planner.previewRenders, [true]);
+
+    finishCamera();
+    await start;
+    assert.deepEqual(planner.previewRenders, [true]);
+    planner.navigationSession.stop();
+    planner.permissions[0]('granted');
+    await new Promise(setImmediate);
     planner.assertListeners(0);
 });
 

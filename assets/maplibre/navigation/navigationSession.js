@@ -217,7 +217,7 @@ export class NavigationSession {
         const navigationMode = segment.mode;
         const generation = ++this.#sessionGeneration;
         try {
-            onActivating?.(navigationMode);
+            onActivating?.();
             this.#isActive = true;
             this.#bicycleDiagnostics?.setMode(navigationMode);
             const isSessionCurrent = () =>
@@ -296,17 +296,12 @@ export class NavigationSession {
                 onError: (error) => console.error('Erreur GPS :', error),
             });
 
-            if (!watchStarted) {
-                if (!isSessionCurrent()) {
-                    this.#cleanupAbortedStart(generation);
-                    return false;
-                }
-                throw new Error('Le suivi GPS de navigation n’a pas démarré.');
-            }
-
             if (!isSessionCurrent()) {
                 this.#cleanupAbortedStart(generation);
                 return false;
+            }
+            if (!watchStarted) {
+                throw new Error('Le suivi GPS de navigation n’a pas démarré.');
             }
 
             await prepareCamera?.();

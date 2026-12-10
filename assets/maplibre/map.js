@@ -514,7 +514,6 @@ export function clearNavigationMap(map) {
 
 export async function activateCompass(
     map,
-    onReading,
     onError,
     canControlCamera = () => true,
     canActivate,
@@ -532,8 +531,6 @@ export async function activateCompass(
         } else {
             hideUserMarkerCompass(map);
         }
-
-        onReading?.(reading);
     }, (error) => {
         hideUserMarkerCompass(map);
         onError?.(error);
