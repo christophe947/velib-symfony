@@ -48,7 +48,7 @@ export function createNavigationEngine(effects) {
     // Un écart inférieur au bruit GPS courant ne suffit pas à préférer une branche future.
     const ROUTE_BRANCH_DISTANCE_ADVANTAGE_METERS = 8;
 
-    function setRouteProgressGeometry(coordinates) {
+    function installRoute(coordinates, destination, mode) {
         currentRouteCoordinates = coordinates;
         cumulativeRouteDistances = [0];
 
@@ -65,6 +65,10 @@ export function createNavigationEngine(effects) {
         lastRouteProgressIndex = 0;
         lastAcceptedRouteProgress = 0;
         lastAcceptedProgressTimestamp = null;
+        navigationDestination = destination;
+        currentRouteMode = mode;
+        resetOffRouteConfirmations();
+        routeGeneration++;
     }
 
     function resetOffRouteConfirmations() {
@@ -84,11 +88,7 @@ export function createNavigationEngine(effects) {
             throw new RangeError(`Unsupported navigation mode: ${mode}`);
         }
 
-        setRouteProgressGeometry(coordinates);
-        navigationDestination = destination;
-        currentRouteMode = mode;
-        routeGeneration++;
-        resetOffRouteConfirmations();
+        installRoute(coordinates, destination, mode);
         lastProcessedGpsTimestamp = null;
     }
 
@@ -191,11 +191,7 @@ export function createNavigationEngine(effects) {
             return false;
         }
 
-        setRouteProgressGeometry(coordinates);
-        navigationDestination = destination;
-        currentRouteMode = mode;
-        routeGeneration++;
-        resetOffRouteConfirmations();
+        installRoute(coordinates, destination, mode);
         isRecalculatingRoute = false;
         isReplacingRoute = false;
         navigationSessionId++;
@@ -249,11 +245,11 @@ export function createNavigationEngine(effects) {
                 return;
             }
 
-            // Remplace l'itinéraire actuel.
-            // La progression repart du début du nouvel itinéraire.
-            setRouteProgressGeometry(segment.geometry);
-            currentRouteMode = segment.mode;
-            routeGeneration++;
+            if (updateWalkingRoute(segment.geometry, segment.mode) === false) {
+                return;
+            }
+
+            installRoute(segment.geometry, navigationDestination, segment.mode);
 
             const recalculationEvent = {
                 sessionId,
@@ -269,11 +265,6 @@ export function createNavigationEngine(effects) {
                 notifyRouteRecalculationListener(listener, recalculationEvent);
             }
 
-            // Réinitialise la détection de déviation.
-            resetOffRouteConfirmations();
-
-            // Met à jour la ligne sur la carte.
-            updateWalkingRoute(segment.geometry, segment.mode);
             // Actualise la distance et la durée dans le panneau.
             updateRouteSummary(
                 formatDistance(segment.distance),

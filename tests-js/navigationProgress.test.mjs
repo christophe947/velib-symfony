@@ -30,11 +30,12 @@ const { MultimodalNavigationController } = await import(
     `data:text/javascript;base64,${Buffer.from(controllerSource).toString('base64')}`
 );
 
-function createEngine(onProgress = null) {
+function createEngine(onProgress = null, overrides = {}) {
     const effects = {
         updateNavigationPosition() {},
         updateWalkingRoute() {},
         updateRouteSummary() {},
+        ...overrides,
     };
 
     if (onProgress) {
@@ -90,6 +91,18 @@ function deferred() {
         resolve = resolvePromise;
     });
     return { promise, resolve };
+}
+
+function valhallaRoute(coordinates) {
+    return {
+        ok: true,
+        json: async () => ({
+            trip: {
+                legs: [{ shape: encodePolyline(coordinates) }],
+                summary: { length: 1, time: 300 },
+            },
+        }),
+    };
 }
 
 test.after(async () => {
@@ -308,29 +321,24 @@ test('stop invalidates later callbacks and observers cannot break the engine', (
 });
 
 test('recalculation retains the event contract for the newly installed route', async (t) => {
-    const originalFetch = globalThis.fetch;
     const events = [];
-    globalThis.fetch = async () => ({
-        ok: true,
-        json: async () => ({
-            trip: {
-                legs: [{
-                    shape: encodePolyline([
-                        [0.01, 0],
-                        [0.02, 0],
-                    ]),
-                }],
-                summary: { length: 1, time: 300 },
-            },
-        }),
-    });
-    t.after(() => {
-        globalThis.fetch = originalFetch;
-    });
+    const effects = [];
+    t.mock.method(globalThis, 'fetch', async () => valhallaRoute(routeCoordinates(0.01, 0.02)));
 
-    const engine = createEngine((event) => events.push(event));
+    const engine = createEngine((event) => events.push(event), {
+        updateWalkingRoute(coordinates, mode) {
+            if (coordinates[0][0] === 0.01) {
+                effects.push(['map', engine.getRouteGeneration(), mode]);
+            }
+            return true;
+        },
+        updateRouteSummary: (...summary) => effects.push(['summary', ...summary]),
+    });
     const routeEvents = [];
-    engine.subscribeToRouteRecalculation((event) => routeEvents.push(event));
+    engine.subscribeToRouteRecalculation((event) => {
+        effects.push(['event', engine.getRouteGeneration(), event.mode]);
+        routeEvents.push(event);
+    });
     engine.setNavigationRoute(routeCoordinates(), {
         longitude: 0.001,
         latitude: 0,
@@ -343,6 +351,11 @@ test('recalculation retains the event contract for the newly installed route', a
     engine.updateNavigationProgress(gpsPosition(0.01, firstTime + 1650));
     await new Promise((resolve) => setTimeout(resolve, 0));
 
+    assert.deepEqual(effects, [
+        ['map', 1, 'pedestrian'],
+        ['event', 2, 'pedestrian'],
+        ['summary', '1.0 km', '5 min'],
+    ]);
     const generationBeforeRecalculation = events[0].routeGeneration;
     assert.equal(events.length, 1);
     engine.updateNavigationProgress(gpsPosition(0.0105, firstTime + 1600));
@@ -365,6 +378,75 @@ test('recalculation retains the event contract for the newly installed route', a
         latitude: 0,
     });
 });
+
+for (const [mode, throws] of [['pedestrian', false], ['bicycle', true]]) {
+    test(`keeps the active ${mode} route when the map ${throws ? 'throws' : 'refuses a recalculation'}`, async (t) => {
+        const newGeometry = routeCoordinates(0.01, 0.001);
+        const fetch = t.mock.method(globalThis, 'fetch', async () => valhallaRoute(newGeometry));
+        const errors = t.mock.method(console, 'error', () => {});
+        const mapError = new Error('Route source rejected the update');
+        const progress = [];
+        const recalculations = [];
+        const summaries = [];
+        const targets = [];
+        const mapAttempts = [];
+        let acceptsNewRoute = false;
+        const engine = createEngine((event) => progress.push(event), {
+            updateNavigationPosition: (_raw, target) => targets.push(target),
+            updateWalkingRoute(coordinates, routeMode) {
+                if (coordinates[0][0] === newGeometry[0][0]) {
+                    mapAttempts.push({ coordinates, mode: routeMode });
+                    if (!acceptsNewRoute) {
+                        if (throws) throw mapError;
+                        return false;
+                    }
+                }
+                return true;
+            },
+            updateRouteSummary: (...summary) => summaries.push(summary),
+        });
+        engine.subscribeToRouteRecalculation((event) => recalculations.push(event));
+        const destination = { longitude: 0.001, latitude: 0 };
+        engine.setNavigationRoute(routeCoordinates(), destination, mode);
+        const generation = engine.getRouteGeneration();
+        const start = Date.now() - 6000;
+        engine.updateNavigationProgress(gpsPosition(0.0007, start));
+        for (const offset of [550, 1100, 1650]) {
+            engine.updateNavigationProgress(gpsPosition(0.01, start + offset));
+        }
+        await new Promise(setImmediate);
+
+        assert.deepEqual(mapAttempts, [{ coordinates: newGeometry, mode }]);
+        assert.equal(engine.getRouteGeneration(), generation);
+        assert.equal(engine.getNavigationMode(), mode);
+        assert.deepEqual(recalculations, []);
+        assert.deepEqual(summaries, []);
+        assert.equal(errors.mock.callCount(), throws ? 1 : 0);
+        if (throws) assert.equal(errors.mock.calls[0].arguments[1], mapError);
+
+        const position = { ...gpsPosition(0.00065, start + 2200), latitude: 0.00003 };
+        engine.updateNavigationProgress(position);
+        assert.equal(progress.length, 2);
+        assert.equal(progress[1].routeGeneration, generation);
+        assert.deepEqual(progress[1].destination, destination);
+        assert.equal(progress[1].distanceRemaining, progress[0].distanceRemaining);
+        assert.equal(targets.at(-1).latitude, 0);
+
+        acceptsNewRoute = true;
+        for (const offset of [2750, 3300, 3850]) {
+            engine.updateNavigationProgress(gpsPosition(0.01, start + offset));
+        }
+        await new Promise(setImmediate);
+
+        assert.equal(fetch.mock.callCount(), 2);
+        assert.equal(mapAttempts.length, 2);
+        assert.equal(engine.getRouteGeneration(), generation + 1);
+        assert.equal(recalculations.length, 1);
+        assert.equal(recalculations[0].routeGeneration, generation + 1);
+        assert.equal(recalculations[0].mode, mode);
+        assert.equal(summaries.length, 1);
+    });
+}
 
 test('a delayed recalculation cannot replace a newer installed route', async (t) => {
     const originalFetch = globalThis.fetch;
@@ -413,6 +495,47 @@ test('a delayed recalculation cannot replace a newer installed route', async (t)
     assert.equal(events.at(-1).mode, 'bicycle');
     assert.equal(events.at(-1).destination.label, 'new route');
     assert.equal(events.at(-1).routeGeneration, 2);
+});
+
+test('a pending destination change invalidates an automatic recalculation before it writes to the map', async (t) => {
+    const response = deferred();
+    const fetch = t.mock.method(globalThis, 'fetch', () => response.promise);
+    const events = [];
+    const recalculations = [];
+    const writes = [];
+    const summaries = [];
+    const engine = createEngine((event) => events.push(event), {
+        updateWalkingRoute: (geometry) => { writes.push(geometry); return true; },
+        updateRouteSummary: (...summary) => summaries.push(summary),
+    });
+    engine.subscribeToRouteRecalculation((event) => recalculations.push(event));
+    engine.setNavigationRoute(routeCoordinates(), { longitude: 0.001, latitude: 0 }, 'bicycle');
+    const start = Date.now() - 3000;
+    for (const offset of [0, 550, 1100]) {
+        engine.updateNavigationProgress(gpsPosition(0.01, start + offset));
+    }
+    assert.equal(fetch.mock.callCount(), 1);
+    const replacementId = engine.beginRouteReplacement();
+    assert.notEqual(replacementId, null);
+
+    response.resolve(valhallaRoute(routeCoordinates(0.01, 0.001)));
+    await new Promise(setImmediate);
+    assert.equal(engine.getRouteGeneration(), 1);
+    assert.deepEqual(writes, []);
+    assert.deepEqual(recalculations, []);
+    assert.deepEqual(summaries, []);
+
+    const newDestination = { longitude: 0.101, latitude: 0 };
+    const geometry = routeCoordinates(0.1, 0.101);
+    assert.equal(engine.commitRouteReplacement(replacementId, geometry, newDestination), true);
+    assert.deepEqual(writes, [geometry]);
+    engine.updateNavigationProgress(gpsPosition(0.1005, start + 1000));
+    assert.deepEqual(events, []);
+    engine.updateNavigationProgress(gpsPosition(0.1005, start + 1650));
+    assert.equal(events.length, 1);
+    assert.deepEqual(events[0].destination, newDestination);
+    assert.equal(events[0].mode, 'bicycle');
+    assert.equal(events[0].routeGeneration, 2);
 });
 
 test('progress subscriptions are removable and receive the same accepted event contract', () => {
@@ -470,7 +593,12 @@ test('stopping while Valhalla is pending suppresses the recalculation event', as
     });
 
     const routeEvents = [];
-    const engine = createEngine();
+    const writes = [];
+    const summaries = [];
+    const engine = createEngine(null, {
+        updateWalkingRoute: (geometry) => writes.push(geometry),
+        updateRouteSummary: (...summary) => summaries.push(summary),
+    });
     engine.subscribeToRouteRecalculation((event) => routeEvents.push(event));
     engine.setNavigationRoute(routeCoordinates(), { longitude: 0.001, latitude: 0 });
     const baseTimestamp = Date.now() - 2200;
@@ -482,19 +610,16 @@ test('stopping while Valhalla is pending suppresses the recalculation event', as
     }
     await new Promise((resolve) => setTimeout(resolve, 0));
 
+    const writesBeforeStop = writes.length;
     engine.stopNavigationProcessing();
-    routeResponse.resolve({
-        ok: true,
-        json: async () => ({
-            trip: {
-                legs: [{ shape: encodePolyline([[0.01, 0], [0.02, 0]]) }],
-                summary: { length: 1, time: 300 },
-            },
-        }),
-    });
+    const stoppedGeneration = engine.getRouteGeneration();
+    routeResponse.resolve(valhallaRoute(routeCoordinates(0.01, 0.02)));
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     assert.equal(routeEvents.length, 0);
+    assert.equal(engine.getRouteGeneration(), stoppedGeneration);
+    assert.equal(writes.length, writesBeforeStop);
+    assert.deepEqual(summaries, []);
     assert.equal(engine.getNavigationMode(), null);
 });
 
