@@ -6,38 +6,6 @@ import { renderRoutePlaceSuggestions } from './ui/routePlannerView.js';
 
 const MIN_QUERY_LENGTH = 3;
 const SEARCH_DEBOUNCE_MS = 250;
-const MAX_POSITION_AGE_MS = 10_000;
-
-function isValidPosition(position) {
-    const age = Date.now() - position?.timestamp;
-
-    return (
-        Number.isFinite(position?.latitude) &&
-        position.latitude >= -90 &&
-        position.latitude <= 90 &&
-        Number.isFinite(position?.longitude) &&
-        position.longitude >= -180 &&
-        position.longitude <= 180 &&
-        Number.isFinite(position?.timestamp) &&
-        age >= 0 &&
-        age <= MAX_POSITION_AGE_MS
-    );
-}
-
-function invalidPositionError(position) {
-    const hasValidCoordinates =
-        Number.isFinite(position?.latitude) &&
-        position.latitude >= -90 &&
-        position.latitude <= 90 &&
-        Number.isFinite(position?.longitude) &&
-        position.longitude >= -180 &&
-        position.longitude <= 180;
-    const error = new Error('The GPS position is invalid or stale.');
-
-    error.code = hasValidCoordinates ? 'POSITION_STALE' : 'POSITION_INVALID';
-
-    return error;
-}
 
 export function createRoutePlannerController(element, { onChange } = {}) {
     if (!element) {
@@ -288,7 +256,7 @@ export function createRoutePlannerController(element, { onChange } = {}) {
         renderSuggestions(field, { loading: true });
 
         try {
-            const position = await requestUserPosition({ maximumAge: 0 });
+            const position = await requestUserPosition();
 
             if (
                 destroyed ||
@@ -298,8 +266,10 @@ export function createRoutePlannerController(element, { onChange } = {}) {
                 return;
             }
 
-            if (!isValidPosition(position)) {
-                throw invalidPositionError(position);
+            if (!isResolvedPlace(position)) {
+                const error = new Error('The GPS position is invalid.');
+                error.code = 'POSITION_INVALID';
+                throw error;
             }
 
             field.selected = {
@@ -487,24 +457,6 @@ export function createRoutePlannerController(element, { onChange } = {}) {
         setCalculating(value) {
             isCalculating = value === true;
             updateCalculateButton();
-        },
-        updateCurrentLocation(position) {
-            const origin = fields.get('origin');
-
-            if (origin.selected?.type !== 'current-location') {
-                return false;
-            }
-
-            origin.selected = {
-                ...origin.selected,
-                latitude: position.latitude,
-                longitude: position.longitude,
-                timestamp: position.timestamp,
-                accuracy: position.accuracy,
-            };
-            updateCalculateButton();
-
-            return true;
         },
         getSelections() {
             return getSelections();

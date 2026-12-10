@@ -17,7 +17,7 @@ function fromSource(source, start, end) {
 }
 
 const functions = [
-    fromSource(panelSource, 'function cancelPlannerCalculation(', 'function waitForAbortableResult('),
+    fromSource(panelSource, 'function cancelPlannerCalculation(', 'function handleRoutePlannerStateChange('),
     fromSource(panelSource, 'function updateRouteSummary(', 'function renderActiveNavigationControls('),
     fromSource(panelSource, 'async function calculateJoinRoute(', 'function resumeNavigation('),
     fromSource(panelSource, 'async function startNavigationSession(', 'export function initStationPanel('),

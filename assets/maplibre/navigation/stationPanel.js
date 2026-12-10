@@ -480,42 +480,6 @@ function cancelPlannerCalculation() {
     }
 }
 
-function waitForAbortableResult(promise, signal) {
-    if (!signal) {
-        return promise;
-    }
-
-    if (signal.aborted) {
-        return Promise.reject(signal.reason);
-    }
-
-    return new Promise((resolve, reject) => {
-        const cleanup = () => signal.removeEventListener('abort', onAbort);
-        const onAbort = () => {
-            cleanup();
-            reject(signal.reason);
-        };
-
-        signal.addEventListener('abort', onAbort, { once: true });
-
-        if (signal.aborted) {
-            onAbort();
-            return;
-        }
-
-        Promise.resolve(promise).then(
-            (value) => {
-                cleanup();
-                resolve(value);
-            },
-            (error) => {
-                cleanup();
-                reject(error);
-            },
-        );
-    });
-}
-
 function handleRoutePlannerStateChange(selections, map) {
     if (isMultimodalJourneyInProgress()) {
         setPlannerCalculationMessage(
@@ -1741,50 +1705,11 @@ async function calculatePlannerRoute(map, styleReady, multimodalRoutePlanner) {
     const requestId = ++routePreviewRequestId;
     activeRouteCalculationRequestId = requestId;
     routePreviewAbortController = new AbortController();
-    let routeOrigin = origin;
 
     routePlannerController?.setCalculating(true);
     setPlannerCalculationMessage('Calcul de l’itinéraire en cours…');
 
     try {
-        if (
-            origin.type === 'current-location' &&
-            !navigationSession.isFreshPosition(origin)
-        ) {
-            setPlannerCalculationMessage(
-                'Actualisation de la position GPS en cours…',
-            );
-
-            const refreshedPosition = await waitForAbortableResult(
-                requestUserPosition({ maximumAge: 0 }),
-                routePreviewAbortController.signal,
-            );
-
-            if (
-                requestId !== routePreviewRequestId ||
-                !isRoutePlannerOpen ||
-                isNavigationFlowActive()
-            ) {
-                return;
-            }
-
-            if (!navigationSession.isFreshPosition(refreshedPosition)) {
-                const error = new Error('The GPS fix is stale.');
-                error.code = 'POSITION_STALE';
-                throw error;
-            }
-
-            routeOrigin = {
-                ...origin,
-                latitude: refreshedPosition.latitude,
-                longitude: refreshedPosition.longitude,
-                timestamp: refreshedPosition.timestamp,
-                accuracy: refreshedPosition.accuracy,
-            };
-            routePlannerController?.updateCurrentLocation(refreshedPosition);
-            rememberUserGpsPosition(map, refreshedPosition);
-        }
-
         const signal = routePreviewAbortController.signal;
         let pedestrianRoute = null;
         let pedestrianError = null;
@@ -1796,7 +1721,7 @@ async function calculatePlannerRoute(map, styleReady, multimodalRoutePlanner) {
         if (!alreadyOnVelib) {
             try {
                 pedestrianRoute = await getRoute(
-                    routeOrigin,
+                    origin,
                     destination,
                     'pedestrian',
                     { signal },
@@ -1827,7 +1752,7 @@ async function calculatePlannerRoute(map, styleReady, multimodalRoutePlanner) {
         } else {
             try {
                 const calculation = await multimodalRoutePlanner.calculate({
-                    origin: routeOrigin,
+                    origin,
                     destination,
                     alreadyOnVelib,
                     signal,
@@ -1973,17 +1898,9 @@ async function calculatePlannerRoute(map, styleReady, multimodalRoutePlanner) {
 
         console.error('Impossible de calculer l’aperçu :', error);
         const message =
-            error?.code === 1 ||
-            error?.code === 2 ||
-            error?.code === 3 ||
-            error?.code === 'POSITION_STALE' ||
-            error?.code === 'POSITION_INVALID' ||
-            error?.message === 'Geolocation unavailable'
-                ? getUserPositionErrorMessage(error)
-                : error instanceof Error &&
-                    error.message === 'Aucun itinéraire trouvé.'
-                  ? 'Aucun itinéraire piéton trouvé pour ces lieux.'
-                  : 'Le calcul a échoué. Vérifie ta connexion puis réessaie.';
+            error instanceof Error && error.message === 'Aucun itinéraire trouvé.'
+                ? 'Aucun itinéraire piéton trouvé pour ces lieux.'
+                : 'Le calcul a échoué. Vérifie ta connexion puis réessaie.';
 
         setPlannerCalculationMessage(message, true);
     } finally {
