@@ -199,15 +199,13 @@ export class NavigationSession {
     async start({
         route,
         routeAlreadyDisplayed = false,
-        compassActivation,
         isCurrent = () => true,
         shouldFollowOnStart = () => true,
         onActivating,
-        onPreparing,
+        onRouteReady,
         prepareCamera,
-        onCameraReady,
     } = {}) {
-        if (this.#isActive) {
+        if (this.#isActive || !isCurrent()) {
             return false;
         }
 
@@ -219,7 +217,6 @@ export class NavigationSession {
         const navigationMode = segment.mode;
         const generation = ++this.#sessionGeneration;
         try {
-            this.#mapEffects.stopBackgroundTracking();
             onActivating?.(navigationMode);
             this.#isActive = true;
             this.#bicycleDiagnostics?.setMode(navigationMode);
@@ -239,28 +236,28 @@ export class NavigationSession {
             this.#wakeLock.start();
             this.#compassExpected = navigationMode !== 'bicycle';
 
+            let isInitialCameraSetup = true;
             if (navigationMode === 'bicycle') {
                 this.#compass.stop();
+            } else {
+                const canActivate = () => isSessionCurrent() && this.#compassExpected;
+                const onError = (error) => {
+                    if (canActivate()) {
+                        console.error('Boussole indisponible :', error);
+                    }
+                };
+                try {
+                    // L’appel au capteur reste synchrone dans le geste utilisateur.
+                    const activation = this.#compass.activate(
+                        () => !isInitialCameraSetup && canActivate(),
+                        onError,
+                        canActivate,
+                    );
+                    void Promise.resolve(activation).catch(onError);
+                } catch (error) {
+                    onError(error);
+                }
             }
-
-            let isInitialCameraSetup = true;
-            const compassPromise =
-                navigationMode === 'bicycle'
-                    ? (compassActivation ?? Promise.resolve())
-                    : (compassActivation ??
-                      this.#compass.activate(
-                          () =>
-                              !isInitialCameraSetup && isSessionCurrent(),
-                          (error) => {
-                              console.error(
-                                  'Boussole indisponible :',
-                                  error,
-                              );
-                          },
-                      ));
-
-            onPreparing?.();
-            await compassPromise;
 
             if (!isSessionCurrent()) {
                 this.#cleanupAbortedStart(generation);
@@ -286,24 +283,39 @@ export class NavigationSession {
                 this.#mapEffects.showUserPosition(this.#lastKnownPosition);
             }
 
-            await prepareCamera?.();
+            onRouteReady?.();
 
             if (!isSessionCurrent()) {
                 this.#cleanupAbortedStart(generation);
                 return false;
             }
 
-            isInitialCameraSetup = false;
-            onCameraReady?.();
+            this.#mapEffects.stopBackgroundTracking();
             const watchStarted = this.#startPositionWatch({
                 sessionGeneration: generation,
                 onError: (error) => console.error('Erreur GPS :', error),
             });
 
             if (!watchStarted) {
+                if (!isSessionCurrent()) {
+                    this.#cleanupAbortedStart(generation);
+                    return false;
+                }
                 throw new Error('Le suivi GPS de navigation n’a pas démarré.');
             }
 
+            if (!isSessionCurrent()) {
+                this.#cleanupAbortedStart(generation);
+                return false;
+            }
+
+            await prepareCamera?.();
+            if (!isSessionCurrent()) {
+                this.#cleanupAbortedStart(generation);
+                return false;
+            }
+
+            isInitialCameraSetup = false;
             return true;
         } catch (error) {
             if (generation === this.#sessionGeneration) {

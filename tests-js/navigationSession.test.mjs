@@ -278,7 +278,6 @@ async function assertFailedStartIsCleanAndRetryable({
     failure,
     mode = 'bicycle',
     route = routeFor(mode),
-    compassActivation = Promise.resolve(),
     prepareCamera,
     requestPosition,
 }) {
@@ -293,7 +292,6 @@ async function assertFailedStartIsCleanAndRetryable({
         await assert.rejects(
             session.start({
                 route,
-                compassActivation,
                 prepareCamera,
             }),
             (error) => error === failure,
@@ -301,7 +299,8 @@ async function assertFailedStartIsCleanAndRetryable({
     });
 
     assert.equal(session.isActive(), false);
-    assert.equal(watches.length, 0);
+    const watchCountBeforeFailure = prepareCamera ? 1 : 0;
+    assert.equal(watches.length, watchCountBeforeFailure);
     assert.equal(events.filter((event) => event === 'wake:stop').length, 1);
     assert.equal(events.filter((event) => event === 'engine:stop').length, 1);
     assert.equal(
@@ -312,18 +311,17 @@ async function assertFailedStartIsCleanAndRetryable({
         events.filter((event) => event === 'map:background:start').length,
         1,
     );
-    assert.deepEqual(clearedWatchIds, []);
+    assert.deepEqual(clearedWatchIds, watches.map(({ id }) => id));
 
     failures[failureName] = null;
     assert.equal(
         await session.start({
             route,
-            compassActivation: Promise.resolve(),
         }),
         true,
     );
     assert.equal(session.isActive(), true);
-    assert.equal(watches.length, 1);
+    assert.equal(watches.length, watchCountBeforeFailure + 1);
     session.stop();
 }
 
@@ -358,9 +356,8 @@ test('preserves walking startup order and stops all session resources', async ()
     assert.equal(
         await session.start({
             route: routeFor('pedestrian'),
-            onPreparing: () => events.push('ui:preparing'),
+            onRouteReady: () => events.push('ui:route-ready'),
             prepareCamera: () => events.push('camera:prepare'),
-            onCameraReady: () => events.push('camera:ready'),
             onStarted: () => events.push('ui:started'),
         }),
         true,
@@ -368,15 +365,16 @@ test('preserves walking startup order and stops all session resources', async ()
 
     assert.equal(session.isActive(), true);
     assert.deepEqual(events.slice(0, 6), [
-        'map:background:stop',
         'map:navigation:pedestrian:true',
         'map:following:true',
         'wake:start',
         'compass:activate',
-        'ui:preparing',
+        'map:route:draw',
+        'engine:route:set',
     ]);
-    assert.ok(events.indexOf('camera:prepare') < events.indexOf('gps:watch:start'));
-    assert.ok(events.indexOf('camera:ready') < events.indexOf('gps:watch:start'));
+    assert.ok(events.indexOf('engine:route:set') < events.indexOf('map:background:stop'));
+    assert.ok(events.indexOf('map:background:stop') < events.indexOf('gps:watch:start'));
+    assert.ok(events.indexOf('gps:watch:start') < events.indexOf('camera:prepare'));
     assert.equal(events.includes('gps:request'), false);
     assert.equal(watches.length, 1);
 
@@ -427,7 +425,6 @@ test('starts bicycle guidance without activating the compass and installs its ro
     assert.equal(
         await session.start({
             route,
-            compassActivation: Promise.resolve(),
             prepareCamera: () => events.push('camera:prepare'),
         }),
         true,
@@ -439,32 +436,43 @@ test('starts bicycle guidance without activating the compass and installs its ro
     assert.ok(events.indexOf('map:route:draw') < events.indexOf('engine:route:set'));
     assert.ok(events.indexOf('engine:route:set') < events.indexOf('map:preview:clear'));
     assert.ok(events.indexOf('map:preview:clear') < events.indexOf('camera:prepare'));
-    assert.ok(events.indexOf('camera:prepare') < events.indexOf('gps:watch:start'));
+    assert.ok(events.indexOf('gps:watch:start') < events.indexOf('camera:prepare'));
     session.stop();
 });
 
-test('rejects a concurrent start while the first session awaits compass activation', async () => {
-    const { session, events, watches } = createSessionHarness();
-    session.rememberPosition(position());
+test('starts the watch and camera while permission is pending and rejects a concurrent start', async () => {
     const compassActivation = createDeferred();
+    const cameraReady = createDeferred();
+    const { session, events, watches, progressedPositions } = createSessionHarness({
+        compassActivationPromise: compassActivation.promise,
+    });
 
     const firstStart = session.start({
         route: routeFor('pedestrian'),
-        compassActivation: compassActivation.promise,
+        prepareCamera: () => {
+            events.push('camera:prepare');
+            return cameraReady.promise;
+        },
     });
     assert.equal(session.isActive(), true);
+    assert.equal(watches.length, 1);
+    assert.ok(events.includes('camera:prepare'));
+    const firstFix = position();
+    watches[0].onPosition(firstFix);
+    assert.deepEqual(progressedPositions, [firstFix]);
     assert.equal(await session.start({ route: routeFor('bicycle') }), false);
 
-    compassActivation.resolve();
+    cameraReady.resolve();
     assert.equal(await firstStart, true);
+    compassActivation.resolve();
     assert.equal(watches.length, 1);
     assert.equal(events.filter((event) => event === 'map:background:stop').length, 1);
     session.stop();
 });
 
-test('an abort during compass activation prevents GPS, camera, and watch startup', async () => {
+test('an abort during compass activation releases the GPS watch and ignores late fixes', async () => {
     const compassActivation = createDeferred();
-    const { session, events, watches } = createSessionHarness({
+    const { session, events, watches, clearedWatchIds, progressedPositions } = createSessionHarness({
         compassActivationPromise: compassActivation.promise,
     });
     const start = session.start({
@@ -477,8 +485,10 @@ test('an abort during compass activation prevents GPS, camera, and watch startup
 
     assert.equal(await start, false);
     assert.equal(events.includes('gps:request'), false);
-    assert.equal(events.includes('camera:prepare'), false);
-    assert.equal(watches.length, 0);
+    assert.equal(events.includes('camera:prepare'), true);
+    assert.deepEqual(clearedWatchIds, [watches[0].id]);
+    watches[0].onPosition(position());
+    assert.deepEqual(progressedPositions, []);
     assert.equal(events.filter((event) => event === 'compass:stop').length, 1);
 });
 
@@ -489,14 +499,17 @@ test('a navigation activation failure is cleaned and can be retried', async () =
     });
 });
 
-test('a rejected asynchronous compass activation is cleaned and retryable', async () => {
-    const failure = new Error('Compass activation rejected');
-
-    await assertFailedStartIsCleanAndRetryable({
-        mode: 'pedestrian',
-        failure,
-        compassActivation: Promise.reject(failure),
+test('a rejected asynchronous compass activation leaves GPS navigation running', async () => {
+    const permission = createDeferred();
+    const { session, watches } = createSessionHarness({ compassActivationPromise: permission.promise });
+    await withQuietConsole(async () => {
+        assert.equal(await session.start({ route: routeFor('pedestrian') }), true);
+        permission.reject(new Error('Compass activation rejected'));
+        await allowPendingStartToContinue();
     });
+    assert.equal(session.isActive(), true);
+    assert.equal(watches.length, 1);
+    session.stop();
 });
 
 test('a wake lock startup failure is cleaned and can be retried', async () => {
@@ -548,7 +561,6 @@ test('a start failure clears a previously cached fix', async () => {
         assert.rejects(
             harness.session.start({
                 route: routeFor('bicycle'),
-                compassActivation: Promise.resolve(),
             }),
             (error) => error === failure,
         ),
@@ -592,7 +604,6 @@ test('a rejected old start cannot clean up a newer session', async () => {
 
     const oldStart = session.start({
         route: routeFor('bicycle'),
-        compassActivation: Promise.resolve(),
         prepareCamera: () => oldCameraWait.promise,
     });
     await allowPendingStartToContinue();
@@ -602,7 +613,6 @@ test('a rejected old start cannot clean up a newer session', async () => {
     assert.equal(
         await session.start({
             route: routeFor('bicycle'),
-            compassActivation: Promise.resolve(),
         }),
         true,
     );
@@ -612,7 +622,7 @@ test('a rejected old start cannot clean up a newer session', async () => {
     await assert.rejects(oldStart, (error) => error === failure);
 
     assert.equal(session.isActive(), true);
-    assert.equal(watches.length, 1);
+    assert.equal(watches.length, 2);
     assert.equal(
         events.filter((event) => event === 'engine:stop').length,
         eventsBeforeOldRejection.filter((event) => event === 'engine:stop')
@@ -662,7 +672,6 @@ test('starts without a cached fix and uses the first navigation-watch fix', asyn
     const route = plannerRoute('pedestrian');
     const start = session.start({
         route,
-        compassActivation: Promise.resolve(),
         prepareCamera: () => events.push('camera:prepare'),
     });
 
@@ -693,7 +702,6 @@ test('does not display an expired cached fix while waiting for the watch', async
         assert.equal(
             await session.start({
                 route: routeFor('pedestrian'),
-                compassActivation: Promise.resolve(),
             }),
             true,
         );
@@ -715,7 +723,6 @@ test('stopping before the first fix clears the watch and ignores its late callba
     assert.equal(
         await session.start({
             route: plannerRoute('bicycle'),
-            compassActivation: Promise.resolve(),
         }),
         true,
     );
@@ -732,13 +739,12 @@ test('stopping before the first fix clears the watch and ignores its late callba
     assert.ok(events.includes('map:background:start'));
 });
 
-test('an abort during camera preparation prevents a navigation watch', async () => {
+test('an abort during camera preparation clears the navigation watch', async () => {
     const cameraReady = createDeferred();
-    const { session, watches } = createSessionHarness();
+    const { session, watches, clearedWatchIds } = createSessionHarness();
     session.rememberPosition(position());
     const start = session.start({
         route: routeFor('bicycle'),
-        compassActivation: Promise.resolve(),
         prepareCamera: () => cameraReady.promise,
     });
 
@@ -747,7 +753,8 @@ test('an abort during camera preparation prevents a navigation watch', async () 
     cameraReady.resolve();
 
     assert.equal(await start, false);
-    assert.equal(watches.length, 0);
+    assert.equal(watches.length, 1);
+    assert.deepEqual(clearedWatchIds, [watches[0].id]);
 });
 
 test('does not wait for a one-shot position and resumes background tracking on stop', async () => {
@@ -760,7 +767,6 @@ test('does not wait for a one-shot position and resumes background tracking on s
     assert.equal(
         await session.start({
             route: routeFor('pedestrian'),
-            compassActivation: Promise.resolve(),
         }),
         true,
     );
@@ -781,7 +787,6 @@ test('a missing navigation watch fails startup and cleans the session', async ()
         assert.rejects(
             session.start({
                 route: plannerRoute('bicycle'),
-                compassActivation: Promise.resolve(),
             }),
             /suivi GPS de navigation n’a pas démarré/,
         ),
@@ -819,7 +824,6 @@ test('clearing an old watch prevents it from progressing a later session', async
 
     await session.start({
         route: routeFor('pedestrian'),
-        compassActivation: Promise.resolve(),
     });
     const oldWatch = watches[0];
     session.stop();
@@ -827,7 +831,6 @@ test('clearing an old watch prevents it from progressing a later session', async
 
     await session.start({
         route: routeFor('bicycle'),
-        compassActivation: Promise.resolve(),
     });
     const currentWatch = watches[1];
 
@@ -868,7 +871,6 @@ test('waits for a newer reliable watch fix when the cached fix becomes stale', a
         session.rememberPosition(cachedPosition);
         await session.start({
             route: routeFor('pedestrian'),
-            compassActivation: Promise.resolve(),
         });
 
         setNow(110_001);
@@ -902,7 +904,6 @@ test('uses the existing one-shot request when no navigation watch exists', async
         assert.rejects(
             session.start({
                 route: routeFor('bicycle'),
-                compassActivation: Promise.resolve(),
             }),
         ),
     );
@@ -943,7 +944,6 @@ test('times out while waiting for a reliable watch fix and permits another reque
         session.rememberPosition(position({ timestamp: 99_997 }));
         await session.start({
             route: routeFor('pedestrian'),
-            compassActivation: Promise.resolve(),
         });
 
         setNow(110_000);
@@ -967,7 +967,6 @@ test('abort signal cancels only its own waiters and allows a retry', async () =>
         session.rememberPosition(position({ timestamp: 99_997 }));
         await session.start({
             route: routeFor('pedestrian'),
-            compassActivation: Promise.resolve(),
         });
         setNow(110_000);
         const controller = new AbortController();
@@ -1002,7 +1001,6 @@ test('session stop resolves watch and one-shot waits without accepting late fixe
         session.rememberPosition(position({ timestamp: 99_997 }));
         await session.start({
             route: routeFor('bicycle'),
-            compassActivation: Promise.resolve(),
         });
 
         setNow(110_000);
@@ -1023,7 +1021,6 @@ test('session stop resolves watch and one-shot waits without accepting late fixe
         assert.rejects(
             noWatchHarness.session.start({
                 route: routeFor('bicycle'),
-                compassActivation: Promise.resolve(),
             }),
         ),
     );
@@ -1043,7 +1040,6 @@ test('enforces afterTimestamp as a strict floor for cached and watched fixes', a
         session.rememberPosition(cachedPosition);
         await session.start({
             route: routeFor('bicycle'),
-            compassActivation: Promise.resolve(),
         });
 
         setNow(110_000);

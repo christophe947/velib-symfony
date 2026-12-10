@@ -87,7 +87,7 @@ export function renderRoutePreview({
           : canStart
           ? `
             <button type="button" class="route-preview-start" data-route-mode="${navigationMode}" ${starting ? 'disabled' : ''}>
-                ${starting ? 'Vérification GPS…' : 'Démarrer'}
+                ${starting ? 'Préparation…' : 'Démarrer'}
             </button>
             <button type="button" class="route-preview-edit" data-edit-route-planner>
                 Modifier

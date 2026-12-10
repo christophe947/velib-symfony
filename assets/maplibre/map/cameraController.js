@@ -680,15 +680,24 @@ export function createCameraController(
         isInitialRecenterPending = canFollowNavigationPosition();
     }
 
-    function recenter(position, displayedPosition = position) {
+    function recenter(
+        position,
+        displayedPosition = position,
+        { preserveInterpolation = false } = {},
+    ) {
         if (!position) {
             return;
         }
 
         isInitialRecenterPending = false;
-        bicycleDiagnostics?.resetInterpolation();
-        lastGpsPosition = position;
-        if (!shouldUseGpsHeading()) {
+        if (!preserveInterpolation) {
+            bicycleDiagnostics?.resetInterpolation();
+            lastGpsPosition = position;
+        }
+        if (preserveInterpolation) {
+            // Le marqueur peut déjà interpoler un fix reçu pendant la bascule 3D.
+            displayedPosition = navigationVisualPosition ?? displayedPosition;
+        } else if (!shouldUseGpsHeading()) {
             const age = Date.now() - position.timestamp;
             const isFreshNavigationPosition =
                 Number.isFinite(position.timestamp) &&
@@ -716,13 +725,17 @@ export function createCameraController(
         setFollowing(true);
         cancelNavigationCameraFrames();
 
-        return animateCamera({
+        const transition = animateCamera({
             center: [displayedPosition.longitude, displayedPosition.latitude],
             zoom: is3D ? 17.5 : 17,
             pitch: is3D ? 55 : 0,
             duration: 500,
             essential: true,
         });
+        if (preserveInterpolation) {
+            requestNavigationCameraFrame();
+        }
+        return transition;
     }
 
     function followPosition(position) {

@@ -575,7 +575,9 @@ async function restoreNavigationCamera(
     const lastKnownPosition = navigationSession.getLastKnownPosition();
 
     if (navigationSession.isFreshPosition(lastKnownPosition)) {
-        await recenterOnUser(map, lastKnownPosition);
+        await recenterOnUser(map, lastKnownPosition, {
+            preserveInterpolation: isStartup,
+        });
     } else if (isStartup) {
         recenterOnNextNavigationFix();
     } else {
@@ -1091,9 +1093,7 @@ async function startNavigationSession(
         route,
         routeAlreadyDisplayed,
         summary,
-        compassActivation,
         shouldFollowOnStart,
-        onCameraReady,
     },
 ) {
     if (navigationSession.isActive()) {
@@ -1103,15 +1103,16 @@ async function startNavigationSession(
     const started = await navigationSession.start({
         route,
         routeAlreadyDisplayed,
-        compassActivation,
         shouldFollowOnStart,
         isCurrent: () => sessionId === navigationSessionId,
         onActivating: () => {
             activeNavigationStation = station;
             activeNavigationRouteSummary = summary;
         },
-        onPreparing: () => {
-            if (
+        onRouteReady: () => {
+            if (station && stationsMatch(displayedStation, station)) {
+                renderActiveNavigationControls();
+            } else if (
                 !station &&
                 isRoutePlannerOpen &&
                 isRoutePreviewOpen &&
@@ -1127,11 +1128,9 @@ async function startNavigationSession(
             restoreNavigationCamera(map, station, sessionId, {
                 isStartup: true,
             }),
-        onCameraReady,
     });
 
     if (started && station && stationsMatch(displayedStation, station)) {
-        renderActiveNavigationControls();
         scheduleNavigationPaneCollapse(station, sessionId);
     } else if (
         started &&
@@ -1215,8 +1214,8 @@ export function initStationPanel(
         },
         compass: {
             stop: stopCompass,
-            activate: (canControlCamera, onError) =>
-                activateCompass(map, undefined, onError, canControlCamera),
+            activate: (canControlCamera, onError, canActivate) =>
+                activateCompass(map, undefined, onError, canControlCamera, canActivate),
             reactivateIfEligible: () => reactivateCompassIfEligible(map),
         },
         wakeLock: screenWakeLock,
@@ -2033,7 +2032,6 @@ async function startPlannerNavigation(map, styleReady) {
     const route = routePreviewData;
     const isMultimodal = route.type === 'multimodal';
     const firstSegment = route.segments[0];
-    const routeMode = firstSegment.mode ?? 'pedestrian';
     const requestId = ++routePreviewRequestId;
     // L’aperçu a déjà suspendu le suivi avant le clic.
     const cameraInteractionId = getCameraInteractionId();
@@ -2042,55 +2040,24 @@ async function startPlannerNavigation(map, styleReady) {
     const startButton = routePreviewElement.querySelector(
         '.route-preview-start',
     );
-    let canControlCamera = false;
-    let sessionId = null;
+    const sessionId = ++navigationSessionId;
 
     isPlannerNavigationStarting = true;
     multimodalNavigationMessage = '';
     multimodalNavigationMessageIsError = false;
     if (startButton) {
         startButton.disabled = true;
-        startButton.textContent = isMultimodal
-            ? 'Préparation…'
-            : 'Vérification GPS…';
+        startButton.textContent = 'Préparation…';
     }
-    setPlannerPreviewMessage(
-        isMultimodal
-            ? 'Préparation de la navigation…'
-            : 'Vérification de la position GPS…',
-    );
+    setPlannerPreviewMessage('Préparation de la navigation…');
 
     const isCurrentPlannerStart = () =>
         requestId === routePreviewRequestId &&
         routePreviewData === route &&
         isRoutePlannerOpen &&
-        isRoutePreviewOpen &&
-        !isNavigationFlowActive();
-
-    // Lance la demande de permission dans le geste du clic. Les lectures ne
-    // pilotent la caméra qu'après la restauration de la vue de navigation.
-    const compassActivation =
-        routeMode === 'bicycle'
-            ? Promise.resolve()
-            : activateCompass(
-                  map,
-                  undefined,
-                  (error) => {
-                      console.error('Boussole indisponible :', error);
-                  },
-                  () => canControlCamera,
-                  isCurrentPlannerStart,
-              );
+        isRoutePreviewOpen;
 
     try {
-        // La demande de permission boussole a été déclenchée dans le clic.
-        await compassActivation;
-
-        if (!isCurrentPlannerStart()) {
-            return;
-        }
-
-        sessionId = ++navigationSessionId;
         isPlannerRouteOutdated = false;
         const summary = {
             distance: formatDistance(firstSegment.distance),
@@ -2101,36 +2068,22 @@ async function startPlannerNavigation(map, styleReady) {
             multimodalJourneyPlan = route;
             ensureMultimodalNavigationSubscription(map);
             const started = await multimodalNavigationController.start(route, {
-                compassActivation,
                 shouldFollowOnStart,
                 isCurrent: () =>
-                    requestId === routePreviewRequestId &&
                     routePreviewData === route &&
-                    isRoutePlannerOpen &&
-                    isRoutePreviewOpen &&
-                    navigationSessionId === sessionId,
+                    navigationSessionId === sessionId &&
+                    (isNavigationStarted() || isCurrentPlannerStart()),
                 onActivating: () => {
                     activeNavigationStation = null;
                     activeNavigationRouteSummary = summary;
-                },
-                onPreparing: () => {
-                    if (
-                        navigationSessionId === sessionId &&
-                        routePreviewData === route
-                    ) {
-                        presentMultimodalJourney(map);
-                    }
                 },
                 prepareCamera: () =>
                     restoreNavigationCamera(map, null, sessionId, {
                         isStartup: true,
                     }),
-                onCameraReady: () => {
-                    canControlCamera = true;
-                },
             });
 
-            if (!started && isCurrentPlannerStart()) {
+            if (!started && isCurrentPlannerStart() && !isNavigationFlowActive()) {
                 multimodalNavigationMessage =
                     'La navigation multimodale n’a pas pu démarrer. Réessaie.';
                 multimodalNavigationMessageIsError = true;
@@ -2141,21 +2094,15 @@ async function startPlannerNavigation(map, styleReady) {
                 station: null,
                 route,
                 summary,
-                compassActivation,
                 shouldFollowOnStart,
-                onCameraReady: () => {
-                    canControlCamera = true;
-                },
             });
         }
     } catch (error) {
-        if (
-            sessionId !== null &&
-            navigationSessionId === sessionId &&
-            routePreviewData === route &&
-            isRoutePlannerOpen &&
-            isRoutePreviewOpen
-        ) {
+        if (navigationSessionId !== sessionId || routePreviewData !== route) {
+            return;
+        }
+
+        if (isRoutePlannerOpen && isRoutePreviewOpen) {
             stopNavigation(map, null, styleReady, {
                 preservePlannerPreview: true,
                 failedPlannerStart: !isNavigationStarted(),
@@ -2181,16 +2128,14 @@ async function startPlannerNavigation(map, styleReady) {
             console.error('Impossible de démarrer l’itinéraire planifié :', error);
         }
     } finally {
-        isPlannerNavigationStarting = false;
-
-        if (!isNavigationStarted()) {
-            const button = routePreviewElement?.querySelector(
-                '.route-preview-start',
-            );
-
-            if (button) {
-                button.disabled = false;
-                button.textContent = 'Démarrer';
+        if (sessionId === navigationSessionId) {
+            isPlannerNavigationStarting = false;
+            if (!isNavigationStarted()) {
+                const button = routePreviewElement?.querySelector('.route-preview-start');
+                if (button) {
+                    button.disabled = false;
+                    button.textContent = 'Démarrer';
+                }
             }
         }
     }
@@ -2273,6 +2218,7 @@ function stopNavigation(
 
     // Invalide les opérations asynchrones de la session.
     navigationSessionId++;
+    isPlannerNavigationStarting = false;
     pendingDestinationChange?.abortController.abort();
     pendingDestinationChange = null;
     destinationChangeError = null;

@@ -58,7 +58,7 @@ function threeSegmentPlan() {
     };
 }
 
-function createHarness({ activateResults = [], activationGate = null } = {}) {
+function createHarness({ activateResults = [], activationGate = null, startupGate = null } = {}) {
     const progressListeners = new Set();
     const routeRecalculationListeners = new Set();
     const sessionEvents = [];
@@ -80,11 +80,15 @@ function createHarness({ activateResults = [], activationGate = null } = {}) {
     };
     const navigationSession = {
         isActive: () => active,
-        async start({ route }) {
+        async start({ route, onRouteReady }) {
             sessionEvents.push({ type: 'start', route });
             active = true;
             mode = route.segments[0].mode;
             routeGeneration++;
+            onRouteReady();
+            if (startupGate) {
+                await startupGate.promise;
+            }
             return true;
         },
         async activateSegment(nextSegment, { isCurrent } = {}) {
@@ -216,7 +220,7 @@ test('walk → bicycle → walk requires explicit pickup and dropoff confirmatio
     const plan = threeSegmentPlan();
     assert.equal(harness.controller.getState().isActive, false);
     const starting = harness.controller.start(plan);
-    assert.equal(harness.controller.getState().phase, 'starting');
+    assert.equal(harness.controller.getState().phase, 'navigating');
     assert.equal(harness.controller.getState().isActive, true);
     await starting;
 
@@ -245,6 +249,40 @@ test('walk → bicycle → walk requires explicit pickup and dropoff confirmatio
     assert.equal(harness.controller.getState().isActive, false);
     assert.equal(harness.events.filter((event) => event.type === 'destination-reached').length, 1);
     assert.equal(harness.sessionEvents.filter((event) => event.type === 'stop').length, 1);
+});
+
+test('accepts the first generation and keeps an early pickup when startup finishes', async () => {
+    const startupGate = deferred();
+    const harness = createHarness({ startupGate });
+    const plan = threeSegmentPlan();
+    const start = harness.controller.start(plan);
+    const generation = harness.navigationEngine.getRouteGeneration();
+    assert.equal(harness.events[0].routeGeneration, generation);
+    await emitArrival(harness, plan.segments[0]);
+    assert.equal(harness.controller.getState().phase, 'awaiting-pickup-confirmation');
+    assert.equal(await harness.controller.confirmPickup(), true);
+    startupGate.resolve();
+
+    assert.equal(await start, true);
+    assert.equal(harness.controller.getState().segmentIndex, 1);
+    assert.equal(harness.controller.getState().phase, 'navigating');
+});
+
+test('a journey completed during camera preparation is still a successful start', async () => {
+    const startupGate = deferred();
+    const harness = createHarness({ startupGate });
+    const plan = threeSegmentPlan();
+    const start = harness.controller.start(plan);
+    await emitArrival(harness, plan.segments[0]);
+    assert.equal(await harness.controller.confirmPickup(), true);
+    await emitArrival(harness, plan.segments[1]);
+    assert.equal(await harness.controller.confirmDropoff(), true);
+    await emitArrival(harness, plan.segments[2]);
+    startupGate.resolve();
+
+    assert.equal(await start, true);
+    assert.equal(harness.controller.getState().phase, 'completed');
+    assert.equal(harness.events.some(({ type }) => type === 'start-failed'), false);
 });
 
 test('exposes a small state and isolates event data between subscribers', async () => {

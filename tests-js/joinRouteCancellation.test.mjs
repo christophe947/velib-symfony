@@ -483,16 +483,17 @@ test('un démarrage échoué efface l’aperçu et permet de recalculer puis red
     assert.equal(scenario.watches.size, 1);
 });
 
-test('un arrêt pendant la permission de boussole empêche l’installation tardive du trajet', async () => {
+test('un arrêt pendant la permission de boussole libère le watch déjà démarré', async () => {
     const scenario = setup(undefined, 'pedestrian');
     await scenario.start();
     const compass = scenario.pauseNext('boussole');
     const start = scenario.startGuidance();
     await compass.waiting;
+    assert.equal(scenario.watches.size, 1);
     scenario.stopGuidance();
     compass.release();
 
-    assert.equal(await start, false);
-    assert.deepEqual(scenario.installedRoutes, []);
+    await start;
+    assert.equal(scenario.installedRoutes.length, 1);
     assert.equal(scenario.watches.size, 0);
 });

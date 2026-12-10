@@ -402,7 +402,7 @@ test('multimodal arrival detection resumes on the real engine after successful r
     };
     const navigationSession = {
         isActive: () => active,
-        async start({ route }) {
+        async start({ route, onRouteReady }) {
             const segment = route.segments[0];
             active = true;
             engine.setNavigationRoute(
@@ -410,6 +410,7 @@ test('multimodal arrival detection resumes on the real engine after successful r
                 segment.destination,
                 segment.mode,
             );
+            onRouteReady();
             return true;
         },
         async activateSegment(segment) {
@@ -665,7 +666,8 @@ test('confirms pickup before the first GPS fix, orients bicycle navigation and c
     const pickup = { id: 'pickup', longitude: 0.001, latitude: 0 };
     const dropoff = { id: 'dropoff', longitude: 0.002, latitude: 0 };
 
-    assert.equal(await journey.start({
+    const cameraPreparation = deferred();
+    const starting = journey.start({
         id: 'pickup-before-gps',
         pickupStation: pickup,
         dropoffStation: dropoff,
@@ -682,7 +684,7 @@ test('confirms pickup before the first GPS fix, orients bicycle navigation and c
             geometry: routeCoordinates(pickup.longitude, dropoff.longitude),
             transfer: { type: 'dropoff', stationId: dropoff.id },
         }],
-    }), true);
+    }, { prepareCamera: () => cameraPreparation.promise });
     assert.equal(engine.getNavigationMode(), 'pedestrian');
     assert.equal(session.getLastKnownPosition(), null);
     assert.equal(bicycleDiagnostics.collecting, false);
@@ -706,6 +708,8 @@ test('confirms pickup before the first GPS fix, orients bicycle navigation and c
     assert.equal(marker.element.classList.contains('is-bicycle-navigation'), true);
     assert.deepEqual(marker.coordinates, [firstFix.longitude, firstFix.latitude]);
     assert.ok(marker.rotation > 0 && marker.rotation <= firstFix.heading);
+    cameraPreparation.resolve();
+    assert.equal(await starting, true);
     onFix(firstFix);
     onFix({ ...firstFix, longitude: 0.00122, timestamp: firstFix.timestamp + 1000 });
     let timestamp = performance.now();

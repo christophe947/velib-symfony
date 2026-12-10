@@ -443,12 +443,12 @@ function updateCameraFromCompass(map, reading) {
     return getCameraController()?.updateFromCompass(reading) === true;
 }
 
-export function recenterOnUser(map, position) {
+export function recenterOnUser(map, position, options) {
     if (!map || !position) {
         return;
     }
 
-    return getCameraController()?.recenter(position);
+    return getCameraController()?.recenter(position, undefined, options);
 }
 
 export function recenterOnNextNavigationFix() {

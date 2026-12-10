@@ -221,10 +221,16 @@ export class MultimodalNavigationController {
     }
 
     async #startNavigationSession(generation, isRetry = false) {
-        const segment = this.#plan.segments[this.#segmentIndex];
+        const plan = this.#plan;
+        const segmentIndex = this.#segmentIndex;
+        const segment = plan.segments[segmentIndex];
+        const initialPickupPending = this.#initialPickupPending;
         const callerIsCurrent = this.#sessionStartOptions.isCurrent;
+        // Une progression peut faire avancer le parcours pendant l’animation.
+        const isJourneyCurrent = () =>
+            this.#plan === plan && ACTIVE_PHASES.includes(this.#phase);
         const isCurrent = () =>
-            generation === this.#generation &&
+            isJourneyCurrent() &&
             (typeof callerIsCurrent !== 'function' || callerIsCurrent());
 
         this.#subscribeToProgress();
@@ -232,38 +238,46 @@ export class MultimodalNavigationController {
         try {
             const started = await this.#navigationSession.start({
                 ...this.#sessionStartOptions,
-                route: this.#plan,
+                route: plan,
                 isCurrent,
+                onRouteReady: () => {
+                    if (generation !== this.#generation || !isCurrent()) {
+                        return;
+                    }
+                    this.#initialPickupPending = false;
+                    this.#pendingTransition = null;
+                    this.#routeGeneration = this.#navigationEngine.getRouteGeneration();
+                    this.#phase = 'navigating';
+                    this.#resetArrivalEvidence();
+                    this.#emit('segment-changed', {
+                        previousSegmentIndex: null,
+                        segmentIndex,
+                        segment: { distance: segment.distance, duration: segment.duration },
+                        routeGeneration: this.#routeGeneration,
+                        isRetry,
+                    });
+                },
             });
 
-            if (generation !== this.#generation) {
-                return false;
+            if (!isJourneyCurrent()) {
+                return this.#plan === plan && this.#phase === 'completed';
             }
 
             if (!started) {
                 throw new Error('La session de navigation n’a pas démarré.');
             }
 
-            this.#initialPickupPending = false;
-            this.#pendingTransition = null;
-            this.#routeGeneration = this.#navigationEngine.getRouteGeneration();
-            this.#phase = 'navigating';
-            this.#resetArrivalEvidence();
-            this.#emit('segment-changed', {
-                previousSegmentIndex: null,
-                segmentIndex: this.#segmentIndex,
-                segment: { distance: segment.distance, duration: segment.duration },
-                routeGeneration: this.#routeGeneration,
-                isRetry,
-            });
             return true;
         } catch (error) {
-            if (generation !== this.#generation) {
-                return false;
+            if (!isJourneyCurrent()) {
+                return this.#plan === plan && this.#phase === 'completed';
             }
 
+            this.#segmentIndex = segmentIndex;
+            this.#initialPickupPending = initialPickupPending;
+            this.#routeGeneration = null;
             this.#phase =
-                isRetry || this.#initialPickupPending
+                isRetry || initialPickupPending
                     ? 'transition-error'
                     : 'error';
             this.#pendingTransition = { kind: 'initial-start' };
