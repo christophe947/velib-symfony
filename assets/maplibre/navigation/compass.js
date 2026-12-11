@@ -4,8 +4,6 @@ let hasCompassAccess = false;
 let permissionRequest = null;
 let compassRequestId = 0;
 
-let lastReading = null;
-
 let orientationHandler = null;
 
 let onReadingCallback = null;
@@ -121,9 +119,6 @@ export async function startCompass(onReading, onError, canActivate = () => true)
                 timestamp: Date.now(),
             };
 
-            lastReading = reading;
-
-            //?.(reading);
             onReadingCallback?.(reading);
         };
 

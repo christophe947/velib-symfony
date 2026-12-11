@@ -455,12 +455,6 @@ export function recenterOnNextNavigationFix() {
     getCameraController()?.recenterOnNextNavigationFix();
 }
 
-export function followUserPosition(map, position) {
-    if (!map || !position) return;
-
-    getCameraController()?.followPosition(position);
-}
-
 export function updateNavigationPosition(map, gpsPosition, displayedPosition) {
     if (!map || !gpsPosition || !displayedPosition) {
         return false;
@@ -482,7 +476,7 @@ export function startBackgroundUserTracking(map) {
     userTracking.start(
         (position) => {
             showUserMarker(map, position);
-            followUserPosition(map, position);
+            getCameraController()?.followPosition(position);
         },
         (error) => {
             console.error('Erreur du suivi GPS :', error);

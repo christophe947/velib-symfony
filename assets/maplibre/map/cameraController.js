@@ -604,6 +604,10 @@ export function createCameraController(
 
     function clearNavigationVisualPosition() {
         isInitialRecenterPending = false;
+        resetNavigationVisualPosition();
+    }
+
+    function resetNavigationVisualPosition() {
         if (navigationMode === 'bicycle') {
             lastStableHeading = null;
         }
@@ -900,21 +904,9 @@ export function createCameraController(
     }
 
     function clearPendingPosition() {
-        if (navigationMode === 'bicycle') {
-            lastStableHeading = null;
-        }
-
         pendingUserPosition = null;
         lastGpsPosition = null;
-        navigationOrientationHeading = null;
-        navigationMode = null;
-        navigationVisualPosition = null;
-        navigationVisualStartPosition = null;
-        navigationVisualTargetPosition = null;
-        navigationVisualStartTime = null;
-        navigationVisualDuration = 0;
-        lastNavigationVisualGpsTimestamp = null;
-        cancelNavigationCameraFrames();
+        resetNavigationVisualPosition();
     }
 
     map.on('pitch', () => {

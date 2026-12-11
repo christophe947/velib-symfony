@@ -1,10 +1,6 @@
-let selectedStation = null;
-
 const listeners = new Set();
 
 export function setSelectedStation(station) {
-    selectedStation = station;
-
     console.log('Station sélectionnée :', station);
 
     listeners.forEach((listener) => {
