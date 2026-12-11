@@ -31,18 +31,18 @@ const { MultimodalNavigationController } = await import(
 );
 
 function createEngine(onProgress = null, overrides = {}) {
-    const effects = {
+    const engine = createNavigationEngine({
         updateNavigationPosition() {},
         updateWalkingRoute() {},
         updateRouteSummary() {},
         ...overrides,
-    };
+    });
 
     if (onProgress) {
-        effects.onProgress = onProgress;
+        engine.subscribeToProgress(onProgress);
     }
 
-    return createNavigationEngine(effects);
+    return engine;
 }
 
 function routeCoordinates(startLongitude = 0, endLongitude = 0.001) {
@@ -557,6 +557,85 @@ test('progress subscriptions are removable and receive the same accepted event c
     assert.equal(events.length, 1);
 });
 
+test('builds a progress event only for enabled subscribers across navigation restarts', () => {
+    const updateNavigationPosition = test.mock.fn();
+    const engine = createEngine(null, { updateNavigationPosition });
+    let destinationCopies = 0;
+    const destination = {
+        longitude: 0.001,
+        latitude: 0,
+        get name() { destinationCopies++; return 'Destination'; },
+    };
+    const sendFix = () => engine.updateNavigationProgress(gpsPosition(0.0005));
+
+    engine.setNavigationRoute(routeCoordinates(), destination, 'pedestrian');
+    sendFix();
+    assert.equal(destinationCopies, 0);
+    engine.stopNavigationProcessing();
+
+    const events = [];
+    let collecting = false;
+    engine.subscribeToProgress((event) => events.push(event), {
+        isEnabled: () => collecting,
+    });
+    engine.setNavigationRoute(routeCoordinates(), destination, 'pedestrian');
+    sendFix();
+    assert.equal(destinationCopies, 0);
+    assert.equal(updateNavigationPosition.mock.callCount(), 2);
+    engine.stopNavigationProcessing();
+
+    collecting = true;
+    for (let index = 0; index < 2; index++) {
+        engine.setNavigationRoute(routeCoordinates(), destination, 'bicycle');
+        sendFix();
+        assert.equal(events.length, index + 1);
+        assert.equal(events[index].mode, 'bicycle');
+        assert.equal(events[index].routeGeneration, engine.getRouteGeneration());
+        engine.stopNavigationProcessing();
+        sendFix();
+        assert.equal(events.length, index + 1);
+    }
+});
+
+for (const action of ['stop', 'replace']) {
+    test(`records the last bicycle fix before a subscriber can ${action} its route`, () => {
+        const engine = createEngine();
+        const destination = { longitude: 0.001, latitude: 0 };
+        const timestamp = Date.now() - 1000;
+        const bicycleFixes = [];
+        engine.subscribeToProgress((event) => bicycleFixes.push(event), {
+            isEnabled: () => engine.getNavigationMode() === 'bicycle',
+        });
+        const events = [];
+        const unsubscribe = engine.subscribeToProgress((event) => {
+            assert.deepEqual(bicycleFixes, [event]);
+            unsubscribe();
+            engine.subscribeToProgress((nextEvent) => events.push(nextEvent));
+            if (action === 'stop') {
+                engine.stopNavigationProcessing();
+            } else {
+                const requestId = engine.beginRouteReplacement();
+                assert.equal(engine.commitRouteReplacement(
+                    requestId, routeCoordinates(), destination, 'pedestrian',
+                ), true);
+            }
+        });
+        engine.setNavigationRoute(routeCoordinates(), destination, 'bicycle');
+        engine.updateNavigationProgress(gpsPosition(0.0005, timestamp));
+        assert.deepEqual(events, []);
+        assert.equal(engine.getRouteGeneration(), 2);
+
+        if (action === 'stop') {
+            engine.setNavigationRoute(routeCoordinates(), destination, 'pedestrian');
+        }
+        engine.updateNavigationProgress(gpsPosition(0.0005, timestamp + 500));
+        assert.equal(bicycleFixes.length, 1);
+        assert.equal(events.length, 1);
+        assert.equal(events[0].mode, 'pedestrian');
+        assert.equal(events[0].routeGeneration, engine.getRouteGeneration());
+    });
+}
+
 test('failed recalculation emits no route-generation event and keeps the active generation', async (t) => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async () => ({ ok: false, status: 503 });
@@ -895,9 +974,9 @@ test('confirms pickup before the first GPS fix, orients bicycle navigation and c
         updateWalkingRoute: (geometry, mode, projection) =>
             mapModule.updateWalkingRoute(map, geometry, mode, bicycleDiagnostics, projection),
         updateRouteSummary() {},
-        get onProgress() {
-            return bicycleDiagnostics.collecting ? bicycleDiagnostics.recordProgress : undefined;
-        },
+    });
+    engine.subscribeToProgress(bicycleDiagnostics.recordProgress, {
+        isEnabled: () => bicycleDiagnostics.collecting,
     });
     let onFix;
     let watchStarts = 0;

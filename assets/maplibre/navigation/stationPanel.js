@@ -1116,10 +1116,13 @@ export function initStationPanel(
         updateWalkingRoute: (coordinates, mode, projection) =>
             updateWalkingRoute(map, coordinates, mode, bicycleDiagnostics, projection),
         updateRouteSummary,
-        get onProgress() {
-            return bicycleDiagnostics?.collecting ? bicycleDiagnostics.recordProgress : undefined;
-        },
     });
+    if (bicycleDiagnostics) {
+        // Compte le fix avant qu’un abonné multimodal puisse arrêter la collecte.
+        navigationEngine.subscribeToProgress(bicycleDiagnostics.recordProgress, {
+            isEnabled: () => bicycleDiagnostics.collecting,
+        });
+    }
     navigationSession = new NavigationSession({
         navigationEngine,
         bicycleDiagnostics,

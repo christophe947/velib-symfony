@@ -5,13 +5,12 @@ import {
     calculateProjectionOnSegment,
 } from '../geography/geometry.js';
 
-export function createNavigationEngine(effects) {
-    const {
-        updateNavigationPosition,
-        updateWalkingRoute,
-        updateRouteSummary,
-    } = effects;
-    const progressListeners = new Set();
+export function createNavigationEngine({
+    updateNavigationPosition,
+    updateWalkingRoute,
+    updateRouteSummary,
+}) {
+    let progressListeners = new Map();
     const routeRecalculationListeners = new Set();
 
     let currentRouteCoordinates = [];
@@ -98,13 +97,17 @@ export function createNavigationEngine(effects) {
         return routeGeneration;
     }
 
-    function subscribeToProgress(listener) {
+    function subscribeToProgress(listener, { isEnabled } = {}) {
         if (typeof listener !== 'function') {
             throw new TypeError('Progress listener must be a function.');
         }
 
-        progressListeners.add(listener);
-        return () => progressListeners.delete(listener);
+        // Une publication garde ses abonnés si un callback modifie les abonnements.
+        progressListeners = new Map(progressListeners).set(listener, isEnabled);
+        return () => {
+            progressListeners = new Map(progressListeners);
+            return progressListeners.delete(listener);
+        };
     }
 
     function subscribeToRouteRecalculation(listener) {
@@ -116,17 +119,33 @@ export function createNavigationEngine(effects) {
         return () => routeRecalculationListeners.delete(listener);
     }
 
-    function notifyProgressListener(listener, event) {
-        try {
-            listener({
-                ...event,
-                position: { ...event.position },
-                destination: event.destination
-                    ? { ...event.destination }
-                    : null,
-            });
-        } catch (error) {
-            console.error('Erreur du callback de progression GPS :', error);
+    function publishProgress(position) {
+        let event;
+        for (const [listener, isEnabled] of progressListeners) {
+            try {
+                if (isEnabled && !isEnabled()) continue;
+
+                event ??= {
+                    position: { ...position },
+                    destination: navigationDestination
+                        ? { ...navigationDestination }
+                        : null,
+                    // Mètres le long de la géométrie routée, pas une distance GPS.
+                    distanceRemaining: Math.max(
+                        0,
+                        cumulativeRouteDistances.at(-1) - lastAcceptedRouteProgress,
+                    ),
+                    mode: currentRouteMode,
+                    routeGeneration,
+                };
+                listener({
+                    ...event,
+                    position: { ...event.position },
+                    destination: event.destination ? { ...event.destination } : null,
+                });
+            } catch (error) {
+                console.error('Erreur du callback de progression GPS :', error);
+            }
         }
     }
 
@@ -500,37 +519,8 @@ export function createNavigationEngine(effects) {
 
         updateNavigationPosition(position, displayedPosition);
 
-        // Le diagnostic peut exposer l'observateur uniquement sur un tronçon vélo.
-        const onProgress = effects.onProgress;
-        if (
-            typeof onProgress === 'function' ||
-            progressListeners.size > 0
-        ) {
-            const finalRouteDistance =
-                cumulativeRouteDistances[cumulativeRouteDistances.length - 1];
-            const progressEvent = {
-                position: { ...position },
-                destination: navigationDestination
-                    ? { ...navigationDestination }
-                    : null,
-                // Mètres le long de la géométrie routée, pas une distance GPS.
-                distanceRemaining: Math.max(
-                    0,
-                    finalRouteDistance - lastAcceptedRouteProgress,
-                ),
-                mode: currentRouteMode,
-                routeGeneration,
-            };
-
-            if (typeof onProgress === 'function') {
-                notifyProgressListener(onProgress, progressEvent);
-            }
-
-            for (const listener of [...progressListeners]) {
-                if (listener !== onProgress) {
-                    notifyProgressListener(listener, progressEvent);
-                }
-            }
+        if (progressListeners.size > 0) {
+            publishProgress(position);
         }
     }
 
