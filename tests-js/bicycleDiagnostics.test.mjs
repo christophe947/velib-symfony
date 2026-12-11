@@ -90,6 +90,18 @@ test('les pauses à vélo restent séparées des intervalles RAF et les angles p
     assert.match(reports[0], /Écart flèche\/caméra .* : 1 · moy\. 2\.0 °/);
 });
 
+test('mesure un angle déjà appliqué sans le compter comme une rotation', () => {
+    const { diagnostics, reports, start } = setup();
+    start('bicycle');
+    diagnostics.recordMarkerHeading(0);
+    diagnostics.recordAngle(359);
+    diagnostics.recordMarkerHeading(undefined);
+    diagnostics.recordAngle(10);
+    diagnostics.finish();
+    assert.match(reports[0], /Écart flèche\/caméra .* : 1 · moy\. 1\.0 °/);
+    assert.match(reports[0], /setRotation 0/);
+});
+
 test('cumule uniquement les phases vélo visibles, sans combler les trous entre phases', () => {
     const { diagnostics, reports, at, progress, start } = setup();
     start('pedestrian');

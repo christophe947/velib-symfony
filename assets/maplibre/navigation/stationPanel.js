@@ -1113,8 +1113,8 @@ export function initStationPanel(
     navigationEngine = createNavigationEngine({
         updateNavigationPosition: (gpsPosition, displayedPosition) =>
             updateNavigationPosition(map, gpsPosition, displayedPosition),
-        updateWalkingRoute: (coordinates, mode) =>
-            updateWalkingRoute(map, coordinates, mode, bicycleDiagnostics),
+        updateWalkingRoute: (coordinates, mode, projection) =>
+            updateWalkingRoute(map, coordinates, mode, bicycleDiagnostics, projection),
         updateRouteSummary,
         get onProgress() {
             return bicycleDiagnostics?.collecting ? bicycleDiagnostics.recordProgress : undefined;

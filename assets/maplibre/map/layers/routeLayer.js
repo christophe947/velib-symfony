@@ -10,6 +10,8 @@ const ROUTE_LAYER_IDS = {
 let destinationMarker = null;
 let activeNavigationRouteFeatures = null;
 let activeNavigationSegmentIndex = 0;
+let publishedRouteProgress = null;
+const observedRouteSources = new WeakSet();
 
 export function setRouteVisibility(map, visibleRoute) {
     if (!map || (visibleRoute !== null && !ROUTE_LAYER_IDS[visibleRoute])) {
@@ -64,10 +66,54 @@ function createRouteFeature(
     };
 }
 
+function invalidatePublishedRouteProgress(source) {
+    if (publishedRouteProgress?.source === source) {
+        publishedRouteProgress = null;
+    }
+}
+
+function handleRouteSourceError(source, error) {
+    invalidatePublishedRouteProgress(source);
+    console.error('Échec de la mise à jour du tracé de navigation :', error);
+}
+
+function observeRouteSource(source) {
+    if (typeof source?.on !== 'function' || observedRouteSources.has(source)) {
+        return;
+    }
+    observedRouteSources.add(source);
+
+    source.on('error', ({ error }) => handleRouteSourceError(source, error));
+}
+
+function setActiveRouteData(source, data, bicycleDiagnostics, publication) {
+    observeRouteSource(source);
+    publishedRouteProgress = publication;
+    try {
+        bicycleDiagnostics?.countRouteUpdate();
+        source.setData(data)?.catch?.((error) => handleRouteSourceError(source, error));
+    } catch (error) {
+        invalidatePublishedRouteProgress(source);
+        throw error;
+    }
+}
+
 function setRouteData(map, layerId, data, isPreview, bicycleDiagnostics) {
     const source = map.getSource(layerId);
+    const feature = layerId === ROUTE_ID
+        ? (data.type === 'Feature' ? data : data.features[activeNavigationSegmentIndex])
+        : null;
+    const publication = feature && {
+        source,
+        coordinates: feature.geometry.coordinates,
+        mode: feature.properties.mode,
+        segmentIndex: 0,
+        coordinate: feature.geometry.coordinates[0],
+    };
 
-    if (source) {
+    if (source && publication) {
+        setActiveRouteData(source, data, bicycleDiagnostics, publication);
+    } else if (source) {
         bicycleDiagnostics?.countRouteUpdate();
         source.setData(data);
     } else {
@@ -75,8 +121,12 @@ function setRouteData(map, layerId, data, isPreview, bicycleDiagnostics) {
             type: 'geojson',
             data,
         });
+        if (publication) {
+            publication.source = map.getSource(layerId);
+            publishedRouteProgress = publication;
+            observeRouteSource(publication.source);
+        }
     }
-
     if (!map.getLayer(layerId)) {
         map.addLayer({
             id: layerId,
@@ -111,57 +161,61 @@ export function drawWalkingRoute(map, coordinates, mode = 'pedestrian', bicycleD
     setRouteVisibility(map, 'walking');
 }
 
-export function updateWalkingRoute(map, coordinates, mode = 'pedestrian', bicycleDiagnostics) {
+export function updateWalkingRoute(
+    map,
+    coordinates,
+    mode = 'pedestrian',
+    bicycleDiagnostics,
+    projection,
+) {
     const source = map.getSource(ROUTE_ID);
 
     if (
         !source ||
         !coordinates?.length ||
-        (mode !== 'pedestrian' && mode !== 'bicycle')
+        (mode !== 'pedestrian' && mode !== 'bicycle') ||
+        (activeNavigationRouteFeatures &&
+            activeNavigationSegmentIndex >= activeNavigationRouteFeatures.length)
     ) {
         return false;
     }
 
-    if (activeNavigationRouteFeatures) {
-        if (activeNavigationSegmentIndex >= activeNavigationRouteFeatures.length) {
-            return false;
-        }
-
-        const updatedFeatures = activeNavigationRouteFeatures.map(
-            (feature, index) =>
-                index === activeNavigationSegmentIndex
-                    ? {
-                          ...feature,
-                          geometry: {
-                              type: 'LineString',
-                              coordinates,
-                          },
-                          properties: {
-                              ...feature.properties,
-                              mode,
-                              isActive: true,
-                          },
-                      }
-                    : feature,
-        );
-        bicycleDiagnostics?.countRouteUpdate();
-        source.setData({
-            type: 'FeatureCollection',
-            features: updatedFeatures,
-        });
-        activeNavigationRouteFeatures = updatedFeatures;
+    // Pour une même géométrie, le point de départ et son index déterminent la ligne restante.
+    if (
+        projection &&
+        publishedRouteProgress?.source === source &&
+        publishedRouteProgress.coordinates === coordinates &&
+        publishedRouteProgress.mode === mode &&
+        publishedRouteProgress.segmentIndex === projection.segmentIndex &&
+        publishedRouteProgress.coordinate[0] === projection.coordinate[0] &&
+        publishedRouteProgress.coordinate[1] === projection.coordinate[1]
+    ) {
         return true;
     }
 
-    bicycleDiagnostics?.countRouteUpdate();
-    source.setData({
-        type: 'Feature',
-        geometry: {
-            type: 'LineString',
-            coordinates,
-        },
-        properties: { mode, segmentIndex: 0, isActive: true },
+    const remaining = projection
+        ? [projection.coordinate, ...coordinates.slice(projection.segmentIndex + 1)]
+        : coordinates;
+    const updatedFeatures = activeNavigationRouteFeatures?.map(
+        (feature, index) =>
+            index === activeNavigationSegmentIndex
+                ? createRouteFeature(remaining, mode, feature.properties.segmentIndex, true)
+                : feature,
+    );
+    const data = updatedFeatures
+        ? { type: 'FeatureCollection', features: updatedFeatures }
+        : createRouteFeature(remaining, mode, 0, true);
+    setActiveRouteData(source, data, bicycleDiagnostics, {
+        source,
+        coordinates,
+        mode,
+        segmentIndex: projection?.segmentIndex ?? 0,
+        coordinate: remaining[0],
     });
+
+    if (updatedFeatures) {
+        activeNavigationRouteFeatures = updatedFeatures;
+    }
 
     return true;
 }
@@ -237,11 +291,10 @@ export function setActiveNavigationRouteSegment(map, segmentIndex, bicycleDiagno
             },
         }),
     );
-    bicycleDiagnostics?.countRouteUpdate();
-    source.setData({
+    setActiveRouteData(source, {
         type: 'FeatureCollection',
         features: updatedFeatures,
-    });
+    }, bicycleDiagnostics, null);
     activeNavigationSegmentIndex = segmentIndex;
     activeNavigationRouteFeatures = updatedFeatures;
     setRouteVisibility(map, 'walking');
@@ -360,6 +413,7 @@ export function clearDestinationMarker() {
 export function clearRouteLayer(map) {
     activeNavigationRouteFeatures = null;
     activeNavigationSegmentIndex = 0;
+    publishedRouteProgress = null;
 
     if (map.getLayer(ROUTE_ID)) {
         map.removeLayer(ROUTE_ID);

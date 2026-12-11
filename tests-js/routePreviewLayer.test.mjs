@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
+import { GeoJSONSource } from '../public/maplibre-assets/maplibre-gl.mjs';
 
 const source = await readFile(
     new URL('../assets/maplibre/map/layers/routeLayer.js', import.meta.url),
@@ -253,6 +255,224 @@ test('met en évidence le segment actif et actualise sa géométrie sans toucher
     assert.deepEqual(map.layers.get('walking-route').paint['line-opacity'], [
         'case', ['boolean', ['get', 'isActive'], true], 0.9, 0.45,
     ]);
+});
+
+test('réutilise le tracé restant sans recopier la géométrie pour une projection identique', () => {
+    const map = createMapDouble();
+    let copies = 0;
+    const geometry = Object.assign([[2, 48], [2.01, 48.01], [2.02, 48.02]], {
+        slice(start) {
+            copies++;
+            return Array.prototype.slice.call(this, start);
+        },
+    });
+    let updates = 0;
+    const diagnostics = { countRouteUpdate: () => { updates++; } };
+    drawWalkingRoute(map, geometry, 'pedestrian');
+
+    assert.equal(updateWalkingRoute(map, geometry, 'pedestrian', diagnostics, {
+        segmentIndex: 0, coordinate: [...geometry[0]],
+    }), true);
+    assert.equal(updates, 0);
+    assert.equal(copies, 0);
+
+    for (let index = 0; index < 10; index++) {
+        assert.equal(updateWalkingRoute(map, geometry, 'pedestrian', diagnostics, {
+            segmentIndex: 0, coordinate: [2.003, 48.003],
+        }), true);
+    }
+    assert.equal(updates, 1);
+    assert.equal(copies, 1);
+
+    const projection = { segmentIndex: 1, coordinate: [2.014, 48.014] };
+    assert.equal(updateWalkingRoute(map, geometry, 'pedestrian', diagnostics, projection), true);
+    assert.equal(updates, 2);
+    assert.equal(copies, 2);
+    const source = map.getSource('walking-route');
+    assert.deepEqual(source.data.geometry.coordinates, [
+        projection.coordinate, geometry[2],
+    ]);
+
+    assert.equal(updateWalkingRoute(map, geometry, 'pedestrian', diagnostics), true);
+    assert.equal(updateWalkingRoute(map, geometry, 'pedestrian', diagnostics, projection), true);
+    assert.equal(updates, 4);
+    assert.deepEqual(source.data.geometry.coordinates, [
+        projection.coordinate, geometry[2],
+    ]);
+});
+
+test('retente une projection non publiée et réécrit le tracé sur une source recréée', (t) => {
+    const map = createMapDouble();
+    const geometry = [[2, 48], [2.01, 48.01]];
+    const projection = { segmentIndex: 0, coordinate: [2.003, 48.003] };
+    const update = () => updateWalkingRoute(map, geometry, 'bicycle', undefined, projection);
+    assert.equal(update(), false);
+    drawWalkingRoute(map, geometry, 'bicycle');
+    const source = map.getSource('walking-route');
+    const error = new Error('source update failed');
+    const fail = t.mock.method(source, 'setData', () => { throw error; });
+    assert.throws(update, error);
+    fail.mock.restore();
+    assert.equal(update(), true);
+    assert.deepEqual(source.data.geometry.coordinates, [projection.coordinate, geometry[1]]);
+
+    map.removeLayer('walking-route');
+    map.removeSource('walking-route');
+    assert.equal(update(), false);
+    map.addSource('walking-route', { data: source.data });
+    map.addLayer({ id: 'walking-route' });
+    const rebuiltSource = map.getSource('walking-route');
+    const write = t.mock.method(rebuiltSource, 'setData');
+    assert.equal(update(), true);
+    assert.equal(write.mock.callCount(), 1);
+    assert.equal(update(), true);
+    assert.equal(write.mock.callCount(), 1);
+});
+
+test('un rejet de setData permet de republier sur la même source, même quand il est tardif', async (t) => {
+    t.mock.method(console, 'error', () => {});
+    const map = createMapDouble();
+    const geometry = [[2, 48], [2.01, 48.01]];
+    drawWalkingRoute(map, geometry, 'bicycle');
+    const source = map.getSource('walking-route');
+    const reject = [];
+    const setData = source.setData.bind(source);
+    const write = t.mock.method(source, 'setData', (data) => new Promise((resolve, fail) => {
+        reject.push(fail);
+        if (reject.length !== 1 && reject.length !== 3) {
+            setData(data);
+            resolve();
+        }
+    }));
+    const update = (longitude) => updateWalkingRoute(map, geometry, 'bicycle', undefined, {
+        segmentIndex: 0, coordinate: [longitude, 48],
+    });
+
+    assert.equal(update(2.003), true);
+    assert.equal(update(2.003), true);
+    assert.equal(write.mock.callCount(), 1);
+    const first = write.mock.calls[0].result;
+    reject[0](new Error('failed current publication'));
+    await assert.rejects(first, /failed current publication/);
+    assert.equal(update(2.003), true);
+    assert.equal(write.mock.callCount(), 2);
+
+    assert.equal(update(2.004), true);
+    assert.equal(update(2.005), true);
+    await write.mock.calls[3].result;
+    const currentData = source.data;
+    const obsolete = write.mock.calls[2].result;
+    reject[2](new Error('failed older publication'));
+    await assert.rejects(obsolete, /failed older publication/);
+    assert.equal(source.data, currentData);
+    assert.equal(write.mock.callCount(), 4);
+    assert.equal(update(2.005), true);
+    assert.equal(update(2.005), true);
+    assert.equal(write.mock.callCount(), 5);
+});
+
+test('les erreurs d’une ancienne source ne provoquent aucune réécriture sur sa remplaçante', async (t) => {
+    t.mock.method(console, 'error', () => {});
+    const map = createMapDouble();
+    const geometry = [[2, 48], [2.01, 48.01]];
+    let reject;
+    const pending = new Promise((_, fail) => { reject = fail; });
+    const oldSource = Object.assign(new EventEmitter(), { setData: () => pending });
+    map.sources.set('walking-route', oldSource);
+    const update = (longitude) => updateWalkingRoute(map, geometry, 'bicycle', undefined, {
+        segmentIndex: 0, coordinate: [longitude, 48],
+    });
+
+    assert.equal(update(2.003), true);
+    assert.equal(update(2.004), true);
+    assert.equal(oldSource.listenerCount('error'), 1);
+    map.removeSource('walking-route');
+    map.addSource('walking-route', { data: null });
+    const currentSource = map.getSource('walking-route');
+    const write = t.mock.method(currentSource, 'setData');
+    assert.equal(update(2.004), true);
+    const currentData = currentSource.data;
+
+    oldSource.emit('error', { error: new Error('error from removed source') });
+    assert.equal(update(2.004), true);
+    assert.equal(write.mock.callCount(), 1);
+
+    reject(new Error('rejection from removed source'));
+    await assert.rejects(pending, /rejection from removed source/);
+    assert.equal(update(2.004), true);
+    assert.equal(write.mock.callCount(), 1);
+    assert.equal(currentSource.data, currentData);
+});
+
+for (const queued of [false, true]) {
+    test(`un échec du worker MapLibre permet de republier ${queued ? 'après un rejet partagé' : 'après un événement error'}`, async (t) => {
+        t.mock.method(console, 'error', () => {});
+        const map = createMapDouble();
+        const geometry = [[2, 48], [2.01, 48.01]];
+        let failWorker;
+        const failed = new Promise((resolve, reject) => { failWorker = reject; });
+        const requests = [];
+        const source = new GeoJSONSource(
+            'walking-route',
+            { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
+            { async getActor() {
+                return { sendAsync({ data }) {
+                    requests.push(data);
+                    return requests.length === 1 ? failed : Promise.resolve({});
+                } };
+            } },
+        );
+        map.sources.set('walking-route', source);
+        const write = t.mock.method(source, 'setData');
+        const errors = [];
+        const update = (longitude) => updateWalkingRoute(map, geometry, 'bicycle', undefined, {
+            segmentIndex: 0, coordinate: [longitude, 48],
+        });
+        assert.equal(update(2.003), true);
+        source.on('error', ({ error }) => {
+            errors.push(error);
+            if (queued) throw new Error('an error listener rejected the shared promise');
+        });
+        if (queued) assert.equal(update(2.004), true);
+        await new Promise(setImmediate);
+        assert.equal(requests.length, 1);
+        const workerError = new Error('worker rejected the data');
+        failWorker(workerError);
+
+        const writesBeforeRetry = queued ? 2 : 1;
+        if (queued) {
+            const results = await Promise.allSettled(write.mock.calls.map(({ result }) => result));
+            assert.deepEqual(results.map(({ status }) => status), ['rejected', 'rejected']);
+        } else {
+            await write.mock.calls[0].result; // Le worker échoue et setData résout la promesse.
+        }
+        assert.deepEqual(errors, [workerError]);
+        assert.equal(requests.length, writesBeforeRetry);
+        assert.equal(write.mock.callCount(), writesBeforeRetry);
+
+        assert.equal(update(queued ? 2.004 : 2.003), true);
+        await write.mock.calls.at(-1).result;
+        assert.equal(requests.length, writesBeforeRetry + 1);
+        assert.equal(update(queued ? 2.004 : 2.003), true);
+        assert.equal(write.mock.callCount(), writesBeforeRetry + 1);
+    });
+}
+
+test('republie une même projection après un changement de tronçon actif', (t) => {
+    const map = createMapDouble();
+    const geometry = [[2, 48], [2.01, 48.01]];
+    const projection = { segmentIndex: 0, coordinate: [2.003, 48.003] };
+    drawNavigationRouteSegments(map, [
+        segment('bicycle', geometry), segment('bicycle', geometry),
+    ]);
+    const source = map.getSource('walking-route');
+    const write = t.mock.method(source, 'setData');
+    assert.equal(updateWalkingRoute(map, geometry, 'bicycle', undefined, projection), true);
+    assert.equal(setActiveNavigationRouteSegment(map, 1), 0);
+    assert.equal(updateWalkingRoute(map, geometry, 'bicycle', undefined, projection), true);
+    assert.equal(updateWalkingRoute(map, geometry, 'bicycle', undefined, projection), true);
+    assert.equal(write.mock.callCount(), 3);
+    assert.deepEqual(source.data.features[1].geometry.coordinates, [projection.coordinate, geometry[1]]);
 });
 
 test('refuse un index invalide ou devenu obsolète et nettoie le plan actif', () => {

@@ -51,8 +51,23 @@ export function showUserMarker(map, position, bicycleDiagnostics) {
         return;
     }
 
-    bicycleDiagnostics?.countMarkerMove();
-    userMarkerState.marker.setLngLat([position.longitude, position.latitude]);
+    const marker = userMarkerState.marker;
+    const coordinates = marker.getLngLat();
+    if (coordinates.lng !== position.longitude || coordinates.lat !== position.latitude) {
+        bicycleDiagnostics?.countMarkerMove();
+        marker.setLngLat([position.longitude, position.latitude]);
+    }
+}
+
+function updateUserMarkerRotation(marker, heading, bicycleDiagnostics) {
+    const rotation = heading ?? 0;
+    if (marker.getRotation() === rotation) {
+        bicycleDiagnostics?.recordMarkerHeading(heading);
+        return;
+    }
+
+    bicycleDiagnostics?.countMarkerRotation(heading);
+    marker.setRotation(rotation);
 }
 
 export function setUserMarkerNavigationMode(map, mode, bicycleDiagnostics) {
@@ -92,8 +107,7 @@ export function setUserMarkerNavigationMode(map, mode, bicycleDiagnostics) {
         }
 
         if (userMarkerState.marker) {
-            bicycleDiagnostics?.countMarkerRotation();
-            userMarkerState.marker.setRotation(0);
+            updateUserMarkerRotation(userMarkerState.marker, undefined, bicycleDiagnostics);
         }
     }
 }
@@ -113,8 +127,7 @@ export function showUserMarkerDirection(map, heading, bicycleDiagnostics) {
 
     // rotationAlignment: 'map' already accounts for map bearing.
     const rotation = ((heading % 360) + 360) % 360;
-    bicycleDiagnostics?.countMarkerRotation(rotation);
-    userMarkerState.marker.setRotation(rotation);
+    updateUserMarkerRotation(userMarkerState.marker, rotation, bicycleDiagnostics);
 }
 
 export function showUserMarkerCompass(map, heading, timestamp) {

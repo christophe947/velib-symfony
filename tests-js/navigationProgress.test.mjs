@@ -154,7 +154,7 @@ for (const [mode, speedLimit, nextLongitude] of [
         const targets = [];
         const engine = createNavigationEngine({
             updateNavigationPosition: (raw, target) => targets.push({ raw, target }),
-            updateWalkingRoute: (coordinates) => drawn.push(coordinates),
+            updateWalkingRoute: (_coordinates, _mode, projection) => drawn.push(projection.coordinate),
             updateRouteSummary() {},
         });
         engine.subscribeToProgress((event) => events.push(event));
@@ -174,7 +174,7 @@ for (const [mode, speedLimit, nextLongitude] of [
         // The plausible advance uses the time since the last accepted progress.
         engine.updateNavigationProgress(gpsPosition(nextLongitude, start + 3000));
         assert.equal(events.length, 2);
-        assert.ok(Math.abs(drawn.at(-1)[0][0] - nextLongitude) < 1e-8);
+        assert.ok(Math.abs(drawn.at(-1)[0] - nextLongitude) < 1e-8);
 
         engine.updateNavigationProgress(gpsPosition(nextLongitude - 0.00004, start + 4000));
         assert.equal(events.length, 3);
@@ -328,7 +328,7 @@ test('recalculation retains the event contract for the newly installed route', a
     const engine = createEngine((event) => events.push(event), {
         updateWalkingRoute(coordinates, mode) {
             if (coordinates[0][0] === 0.01) {
-                effects.push(['map', engine.getRouteGeneration(), mode]);
+                    effects.push(['map', engine.getRouteGeneration(), mode]);
             }
             return true;
         },
@@ -769,6 +769,7 @@ test('confirms pickup before the first GPS fix, orients bicycle navigation and c
     let frameId = 0;
     class MapDouble extends EventEmitter {
         bearing = 0;
+        center = [0, 0];
         sources = new Map();
         layers = new Map();
         addControl(control) { control.onAdd(this); }
@@ -793,9 +794,20 @@ test('confirms pickup before the first GPS fix, orients bicycle navigation and c
         }
         getCanvasContainer() { return { addEventListener() {}, ownerDocument: document }; }
         getPitch() { return 55; }
-        getCenter() { return { lng: 0, lat: 0, distanceTo: () => 0 }; }
+        getCenter() {
+            const [lng, lat] = this.center;
+            return { lng, lat, distanceTo: (target) => {
+                const [targetLng, targetLat] = Array.isArray(target) ? target : [target.lng, target.lat];
+                return 111_000 * Math.hypot(targetLng - lng, targetLat - lat);
+            } };
+        }
         getBearing() { return this.bearing; }
-        jumpTo({ bearing }) { calls.jumpTo++; this.bearing = bearing; }
+        jumpTo({ center, bearing }) {
+            assert.deepEqual(center, markers[0].coordinates);
+            calls.jumpTo++;
+            this.center = center;
+            this.bearing = bearing;
+        }
     }
 
     const browser = {
@@ -817,6 +829,7 @@ test('confirms pickup before the first GPS fix, orients bicycle navigation and c
                     addEventListener() {},
                     setAttribute() {},
                     classList: {
+                        add: (name) => classes.add(name),
                         toggle: (name, enabled) => enabled ? classes.add(name) : classes.delete(name),
                         remove: (name) => classes.delete(name),
                         contains: (name) => classes.has(name),
@@ -838,9 +851,11 @@ test('confirms pickup before the first GPS fix, orients bicycle navigation and c
                     markers.push(this);
                 }
                 setLngLat(coordinates) { calls.setLngLat++; this.coordinates = coordinates; return this; }
+                getLngLat() { return { lng: this.coordinates[0], lat: this.coordinates[1] }; }
                 setPopup() { return this; }
                 addTo() { return this; }
                 setRotation(rotation) { calls.setRotation++; this.rotation = rotation; return this; }
+                getRotation() { return this.rotation; }
             },
             Popup: class {
                 setText() { return this; }
@@ -856,6 +871,10 @@ test('confirms pickup before the first GPS fix, orients bicycle navigation and c
     }
 
     const mapModule = await import(pathToFileURL(join(moduleDirectory, 'map.js')).href);
+    const {
+        hideUserMarkerCompass, setUserMarkerNavigationMode,
+        showUserMarkerCompass, showUserMarkerDirection,
+    } = await import(pathToFileURL(join(moduleDirectory, 'location/geolocation.js')).href);
     const { NavigationSession } = await import(
         pathToFileURL(join(moduleDirectory, 'navigation/navigationSession.js')).href
     );
@@ -873,8 +892,8 @@ test('confirms pickup before the first GPS fix, orients bicycle navigation and c
 
     const engine = createNavigationEngine({
         updateNavigationPosition: (...positions) => mapModule.updateNavigationPosition(map, ...positions),
-        updateWalkingRoute: (geometry, mode) =>
-            mapModule.updateWalkingRoute(map, geometry, mode, bicycleDiagnostics),
+        updateWalkingRoute: (geometry, mode, projection) =>
+            mapModule.updateWalkingRoute(map, geometry, mode, bicycleDiagnostics, projection),
         updateRouteSummary() {},
         get onProgress() {
             return bicycleDiagnostics.collecting ? bicycleDiagnostics.recordProgress : undefined;
@@ -953,7 +972,7 @@ test('confirms pickup before the first GPS fix, orients bicycle navigation and c
     const bicycleStartCalls = { ...calls };
     const progress = [];
     engine.subscribeToProgress((event) => progress.push(event));
-    const firstFix = { ...gpsPosition(0.0012, Date.now() - 1500), speed: 5, heading: 90 };
+    const firstFix = { ...gpsPosition(0.0012, Date.now() - 4500), speed: 5, heading: 90 };
     onFix(firstFix);
     assert.equal(progress.length, 1);
     assert.equal(progress[0].mode, 'bicycle');
@@ -966,7 +985,15 @@ test('confirms pickup before the first GPS fix, orients bicycle navigation and c
     cameraPreparation.resolve();
     assert.equal(await starting, true);
     onFix(firstFix);
-    onFix({ ...firstFix, longitude: 0.00122, timestamp: firstFix.timestamp + 1000 });
+    for (let index = 1; index < 10; index++) {
+        onFix({ ...firstFix, speed: 0, heading: null, timestamp: firstFix.timestamp + index * 200 });
+    }
+    assert.equal(progress.length, 10);
+    assert.equal(calls.setData - bicycleStartCalls.setData, 1);
+    assert.equal(calls.setLngLat - bicycleStartCalls.setLngLat, 1);
+    assert.equal(calls.setRotation - bicycleStartCalls.setRotation, 1);
+
+    onFix({ ...firstFix, longitude: 0.00122, timestamp: firstFix.timestamp + 2800 });
     let timestamp = performance.now();
     for (let frame = 0; frame < 60 && frames.size; frame++) {
         const pending = [...frames.values()];
@@ -977,7 +1004,7 @@ test('confirms pickup before the first GPS fix, orients bicycle navigation and c
     assert.ok(Math.abs(map.getBearing() - marker.rotation) <= 0.5);
     assert.equal(reports.length, 0);
     assert.ok(calls.setLngLat > 1);
-    assert.ok(calls.setRotation > 1);
+    assert.equal(calls.setRotation - bicycleStartCalls.setRotation, 2);
     assert.ok(calls.jumpTo > 0);
     let measuredCalls;
     engine.subscribeToProgress(() => {
@@ -988,13 +1015,30 @@ test('confirms pickup before the first GPS fix, orients bicycle navigation and c
     });
     // L'observateur métier arrête la session dans le callback du fix.
     // Le fix qui l'a déclenché doit déjà compter dans le bilan.
-    const thirdFix = { ...firstFix, longitude: 0.00124, timestamp: firstFix.timestamp + 1400 };
+    const thirdFix = { ...firstFix, longitude: 0.00124, timestamp: firstFix.timestamp + 3300 };
     onFix(thirdFix);
     assert.equal(bicycleDiagnostics.collecting, false);
-    assert.match(reports[0], /affichage accepté : 4 \/ 3 \/ 3/);
+    assert.match(reports[0], /affichage accepté : 13 \/ 12 \/ 12/);
     assert.match(measuredCalls, /setData 3$/);
     assert.ok(reports[0].includes(measuredCalls));
     assert.match(reports[0], /Intervalles RAF en interpolation : \d+ · moy\./);
     onFix(gpsPosition(0.0013));
     assert.equal(reports.length, 1);
+
+    const rotationCount = calls.setRotation;
+    setUserMarkerNavigationMode(map, 'bicycle', bicycleDiagnostics);
+    for (const heading of [0, 360, 359, 359, 360, 0, 1, 1]) {
+        showUserMarkerDirection(map, heading, bicycleDiagnostics);
+    }
+    assert.equal(calls.setRotation - rotationCount, 3);
+    assert.equal(marker.rotation, 1);
+    setUserMarkerNavigationMode(map, 'pedestrian', bicycleDiagnostics);
+    assert.equal(marker.rotation, 0);
+    assert.equal(calls.setRotation - rotationCount, 4);
+    showUserMarkerDirection(map, 90, bicycleDiagnostics);
+    assert.equal(calls.setRotation - rotationCount, 4);
+    showUserMarkerCompass(map, 42, Date.now());
+    assert.equal(marker.rotation, 42);
+    assert.equal(marker.element.classList.contains('has-compass-heading'), true);
+    hideUserMarkerCompass(map);
 });

@@ -257,6 +257,9 @@ export function createBicycleDiagnostics({
         countMarkerMove() {
             if (collecting) result.markerMoves++;
         },
+        recordMarkerHeading(heading) {
+            if (collecting) markerHeading = heading;
+        },
         countMarkerRotation(heading) {
             if (!collecting) return;
             result.markerRotations++;

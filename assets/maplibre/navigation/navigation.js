@@ -16,7 +16,6 @@ export function createNavigationEngine(effects) {
 
     let currentRouteCoordinates = [];
     let cumulativeRouteDistances = [];
-    let lastRouteProgressIndex = 0;
     let lastAcceptedRouteProgress = 0;
     let lastAcceptedProgressTimestamp = null;
     // Horloge des fixes valides reçus pendant la session, y compris hors itinéraire.
@@ -62,7 +61,6 @@ export function createNavigationEngine(effects) {
             );
         }
 
-        lastRouteProgressIndex = 0;
         lastAcceptedRouteProgress = 0;
         lastAcceptedProgressTimestamp = null;
         navigationDestination = destination;
@@ -480,24 +478,11 @@ export function createNavigationEngine(effects) {
             closestProgressCandidate.progress,
         );
         lastAcceptedProgressTimestamp = timestamp;
-        lastRouteProgressIndex = Math.max(
-            lastRouteProgressIndex,
-            closestProgressCandidate.segmentIndex,
+        updateWalkingRoute(
+            currentRouteCoordinates,
+            currentRouteMode,
+            closestProgressCandidate,
         );
-
-        // Le tracé restant commence à la projection acceptée.
-        const remainingCoordinates = closestProgressCandidate.coordinate
-            ? [
-                  closestProgressCandidate.coordinate,
-                  ...currentRouteCoordinates.slice(
-                      closestProgressCandidate.segmentIndex + 1,
-                  ),
-              ]
-            : currentRouteCoordinates.slice(lastRouteProgressIndex);
-
-        if (remainingCoordinates.length >= 2) {
-            updateWalkingRoute(remainingCoordinates, currentRouteMode);
-        }
 
         const maxSnapDistance = Math.min(20, Math.max(8, accuracy));
         const canDisplayProjection =
@@ -559,7 +544,6 @@ export function createNavigationEngine(effects) {
         // Réinitialise les états de navigation.
         currentRouteCoordinates = [];
         cumulativeRouteDistances = [];
-        lastRouteProgressIndex = 0;
         lastAcceptedRouteProgress = 0;
         lastAcceptedProgressTimestamp = null;
         lastProcessedGpsTimestamp = null;
