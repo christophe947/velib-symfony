@@ -817,6 +817,49 @@ test('retains only the newest fresh raw fix and newest reliable fix', async () =
     });
 });
 
+test('validates each watch fix once, maintains both caches and forwards rejected fixes', async (t) => {
+    await withFixedNow(100_000, async () => {
+        const { session, watches, progressedPositions } = createSessionHarness();
+        await session.start({ route: routeFor('bicycle') });
+        t.after(() => session.stop());
+        const validation = t.mock.method(session, 'isFreshPosition');
+        const send = (fix) => {
+            const checks = validation.mock.callCount();
+            const forwarded = progressedPositions.length;
+            watches[0].onPosition(fix);
+            assert.equal(validation.mock.callCount() - checks, 1);
+            assert.equal(progressedPositions.length, forwarded + 1);
+            assert.equal(progressedPositions.at(-1), fix);
+        };
+
+        const boundary = position({ timestamp: 90_000, accuracy: 25 });
+        send(boundary);
+        assert.equal(session.getLastKnownPosition(), boundary);
+        assert.equal(await session.getReliablePosition(), boundary);
+
+        send(position({ timestamp: 89_999 }));
+        send(position({ timestamp: 99_999, latitude: 91 }));
+        send(position({ timestamp: 100_001 }));
+        send(position({ timestamp: NaN }));
+        assert.equal(session.getLastKnownPosition(), boundary);
+        assert.equal(await session.getReliablePosition(), boundary);
+
+        const precise = position({ timestamp: 98_000 });
+        const imprecise = position({ timestamp: 99_000, accuracy: 25.01 });
+        send(precise);
+        send(imprecise);
+        send(position({ timestamp: 97_999 }));
+        send(position({ timestamp: 98_000, accuracy: 1 }));
+        assert.equal(session.getLastKnownPosition(), imprecise);
+        assert.equal(await session.getReliablePosition(), precise);
+
+        const preciseAtSameTime = position({ timestamp: imprecise.timestamp, accuracy: 25 });
+        send(preciseAtSameTime);
+        assert.equal(session.getLastKnownPosition(), imprecise);
+        assert.equal(await session.getReliablePosition(), preciseAtSameTime);
+    });
+});
+
 test('clearing an old watch prevents it from progressing a later session', async () => {
     const { session, watches, clearedWatchIds, progressedPositions } =
         createSessionHarness();
@@ -1053,6 +1096,68 @@ test('enforces afterTimestamp as a strict floor for cached and watched fixes', a
         assert.equal(await wait, newerPosition);
         session.stop();
     });
+});
+
+test('each watch waiter keeps its own strict timestamp floor', async (t) => {
+    await withFixedNow(100_000, async () => {
+        const { session, watches } = createSessionHarness();
+        await session.start({ route: routeFor('pedestrian') });
+        t.after(() => session.stop());
+
+        const first = session.getReliablePosition({ afterTimestamp: 99_700 });
+        let laterResult;
+        const later = session.getReliablePosition({ afterTimestamp: 99_800 }).then((fix) => {
+            laterResult = fix;
+            return fix;
+        });
+        const firstFix = position({ timestamp: 99_800, accuracy: 25 });
+        watches[0].onPosition(firstFix);
+        assert.equal(await first, firstFix);
+
+        watches[0].onPosition(position({ timestamp: 99_800, accuracy: 1 }));
+        watches[0].onPosition(position({ timestamp: 99_900, accuracy: 26 }));
+        await new Promise(setImmediate);
+        assert.equal(laterResult, undefined);
+
+        const laterFix = position({ timestamp: 99_900, accuracy: 25 });
+        watches[0].onPosition(laterFix);
+        assert.equal(await later, laterFix);
+    });
+});
+
+test('stopping during waiter resolution clears pending waits and prevents engine progress', async (t) => {
+    const { session, watches, clearedWatchIds, progressedPositions } = createSessionHarness();
+    await session.start({ route: routeFor('bicycle') });
+    t.after(() => session.stop());
+    const { signal } = new AbortController();
+    const removeAbortListener = signal.removeEventListener.bind(signal);
+    t.mock.method(signal, 'removeEventListener', (...args) => {
+        removeAbortListener(...args);
+        session.stop();
+    });
+
+    const first = session.getReliablePosition({ signal });
+    const pending = session.getReliablePosition();
+    const fix = position();
+    const oldWatch = watches[0];
+    oldWatch.onPosition(fix);
+
+    assert.equal(await first, fix);
+    assert.equal(await pending, null);
+    assert.equal(session.isActive(), false);
+    assert.equal(session.getLastKnownPosition(), null);
+    assert.deepEqual(clearedWatchIds, [oldWatch.id]);
+    assert.deepEqual(progressedPositions, []);
+
+    await session.start({ route: routeFor('pedestrian') });
+    const afterRestart = session.getReliablePosition();
+    oldWatch.onPosition(position());
+    assert.equal(session.getLastKnownPosition(), null);
+    assert.deepEqual(progressedPositions, []);
+    const newFix = position();
+    watches[1].onPosition(newFix);
+    assert.equal(await afterRestart, newFix);
+    assert.deepEqual(progressedPositions, [newFix]);
 });
 
 test('activates a bicycle segment without restarting GPS or the wake lock', async () => {

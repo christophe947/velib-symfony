@@ -89,13 +89,16 @@ export class NavigationSession {
         return age >= 0 && age <= 10_000;
     }
 
-    #isReliablePosition(position) {
+    #hasReliableAccuracy(position) {
         return (
-            this.isFreshPosition(position) &&
             Number.isFinite(position.accuracy) &&
             position.accuracy >= 0 &&
             position.accuracy <= 25
         );
+    }
+
+    #isReliablePosition(position) {
+        return this.isFreshPosition(position) && this.#hasReliableAccuracy(position);
     }
 
     rememberPosition(position) {
@@ -111,7 +114,7 @@ export class NavigationSession {
         }
 
         if (
-            this.#isReliablePosition(position) &&
+            this.#hasReliableAccuracy(position) &&
             (!Number.isFinite(this.#lastReliablePosition?.timestamp) ||
                 position.timestamp > this.#lastReliablePosition.timestamp)
         ) {
@@ -615,22 +618,14 @@ export class NavigationSession {
                     }
 
                     this.#bicycleDiagnostics?.recordGps(position?.timestamp);
-                    const previousReliableTimestamp =
-                        this.#lastReliablePosition?.timestamp;
+                    const previousReliablePosition = this.#lastReliablePosition;
                     this.rememberPosition(position);
-                    const latestReliablePosition = this.#lastReliablePosition;
-                    const reliablePositionUpdated =
-                        this.#isReliablePosition(position) &&
-                        latestReliablePosition?.timestamp ===
-                            position.timestamp &&
-                        (!Number.isFinite(previousReliableTimestamp) ||
-                            position.timestamp > previousReliableTimestamp);
-
-                    this.#resolveReliablePositionWaiters(
-                        latestReliablePosition,
-                        reliablePositionUpdated,
-                        sessionGeneration,
-                    );
+                    if (this.#lastReliablePosition !== previousReliablePosition) {
+                        this.#resolveReliablePositionWaiters(
+                            this.#lastReliablePosition,
+                            sessionGeneration,
+                        );
+                    }
 
                     if (
                         !this.#isWatchingPosition ||
@@ -749,15 +744,7 @@ export class NavigationSession {
         });
     }
 
-    #resolveReliablePositionWaiters(
-        position,
-        reliablePositionUpdated,
-        sessionGeneration,
-    ) {
-        if (!reliablePositionUpdated || !position) {
-            return;
-        }
-
+    #resolveReliablePositionWaiters(position, sessionGeneration) {
         for (const waiter of this.#reliablePositionWaiters) {
             if (
                 waiter.sessionGeneration === sessionGeneration &&
