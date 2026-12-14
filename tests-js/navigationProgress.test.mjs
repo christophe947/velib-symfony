@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
+import { LngLat } from '../public/maplibre-assets/maplibre-gl.mjs';
 
 const sourceRoot = new URL('../assets/maplibre/', import.meta.url);
 const moduleDirectory = await mkdtemp(join(tmpdir(), 'velib-navigation-test-'));
@@ -873,13 +874,7 @@ test('confirms pickup before the first GPS fix, orients bicycle navigation and c
         }
         getCanvasContainer() { return { addEventListener() {}, ownerDocument: document }; }
         getPitch() { return 55; }
-        getCenter() {
-            const [lng, lat] = this.center;
-            return { lng, lat, distanceTo: (target) => {
-                const [targetLng, targetLat] = Array.isArray(target) ? target : [target.lng, target.lat];
-                return 111_000 * Math.hypot(targetLng - lng, targetLat - lat);
-            } };
-        }
+        getCenter() { return LngLat.convert(this.center); }
         getBearing() { return this.bearing; }
         jumpTo({ center, bearing }) {
             assert.deepEqual(center, markers[0].coordinates);

@@ -1,3 +1,5 @@
+import { calculateDistanceBetweenCoordinates } from '../geography/geometry.js';
+
 export function createCameraController(
     map,
     {
@@ -268,7 +270,7 @@ export function createCameraController(
         const position = navigationVisualPosition ?? lastGpsPosition;
         const targetCenter = position
             ? [position.longitude, position.latitude]
-            : map.getCenter();
+            : map.getCenter().toArray();
         const targetBearing =
             is3D && navigationOrientationHeading !== null
                 ? navigationOrientationHeading
@@ -287,7 +289,10 @@ export function createCameraController(
         }
 
         const { targetCenter, targetBearing } = getNavigationCameraTargets();
-        const centerDistance = map.getCenter().distanceTo(targetCenter);
+        const centerDistance = calculateDistanceBetweenCoordinates(
+            map.getCenter().toArray(),
+            targetCenter,
+        );
         const bearingDifference =
             ((targetBearing - map.getBearing() + 540) % 360) - 180;
 
@@ -487,7 +492,10 @@ export function createCameraController(
                     getNavigationCameraTargets();
                 const currentCenter = map.getCenter();
                 const currentBearing = map.getBearing();
-                const centerDistance = currentCenter.distanceTo(targetCenter);
+                const centerDistance = calculateDistanceBetweenCoordinates(
+                    currentCenter.toArray(),
+                    targetCenter,
+                );
                 const bearingDifference =
                     ((targetBearing - currentBearing + 540) % 360) - 180;
 

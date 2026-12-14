@@ -3,13 +3,19 @@ import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { LngLat } from '../public/maplibre-assets/maplibre-gl.mjs';
 
 const cameraSource = await readFile(
     new URL('../assets/maplibre/map/cameraController.js', import.meta.url),
     'utf8',
 );
+const geometrySource = await readFile(
+    new URL('../assets/maplibre/geography/geometry.js', import.meta.url),
+    'utf8',
+);
+const geometryUrl = `data:text/javascript;base64,${Buffer.from(geometrySource).toString('base64')}`;
 const { createCameraController } = await import(
-    `data:text/javascript;base64,${Buffer.from(cameraSource).toString('base64')}`
+    `data:text/javascript;base64,${Buffer.from(cameraSource.replace('../geography/geometry.js', geometryUrl)).toString('base64')}`
 );
 const sessionSource = await readFile(
     new URL('../assets/maplibre/navigation/navigationSession.js', import.meta.url),
@@ -66,6 +72,7 @@ function mockAnimationFrames(t) {
 
 class MapDouble extends EventEmitter {
     pitch = 0;
+    bearing = 90;
     center = [position.longitude, position.latitude];
     moves = [];
     jumps = [];
@@ -73,18 +80,11 @@ class MapDouble extends EventEmitter {
     canvas = { addEventListener() {}, ownerDocument: { addEventListener() {} } };
 
     getPitch() { return this.pitch; }
-    getBearing() { return 90; }
-    getCenter() {
-        const [longitude, latitude] = this.center;
-        return {
-            distanceTo: (target) => Array.isArray(target)
-                ? 111_195 * Math.hypot(target[0] - longitude, target[1] - latitude)
-                : 0,
-        };
-    }
+    getBearing() { return this.bearing; }
+    getCenter() { return LngLat.convert(this.center); }
     getCanvasContainer() { return this.canvas; }
 
-    easeTo(options, eventData) {
+    easeTo(options, eventData = {}) {
         this.stop();
         this.moves.push(options);
         this.movement = { options, eventData };
@@ -95,6 +95,7 @@ class MapDouble extends EventEmitter {
         this.stop();
         this.jumps.push(options);
         this.center = options.center;
+        this.bearing = options.bearing;
         this.emit('movestart', eventData);
     }
 
@@ -102,6 +103,7 @@ class MapDouble extends EventEmitter {
         const { options } = this.movement;
         this.pitch = pitch;
         if (options.center) this.center = options.center;
+        if (options.bearing !== undefined) this.bearing = options.bearing;
         this.emit('pitch');
         this.stop();
     }
@@ -612,6 +614,109 @@ function startInterpolation(t, { startIn3D, mode }) {
     return { ...fixture, frames, nextFix };
 }
 
+for (const startIn3D of [false, true]) {
+    test(`la caméra vélo suit 60 déplacements inférieurs à 10 cm en ${startIn3D ? '3D' : '2D'}`, (t) => {
+        const frames = mockAnimationFrames(t);
+        const { map, camera, markerPositions } = setup({ startIn3D });
+        const initialFix = { ...fix(Date.now() - 3_000), heading: 90, speed: 20 / 3.6 };
+        const fixAt = (seconds, heading = 90) => ({
+            ...initialFix,
+            timestamp: initialFix.timestamp + seconds * 1_000,
+            latitude: initialFix.latitude + initialFix.speed * seconds / 111_195,
+            heading,
+        });
+        camera.beginNavigationPositionTracking(initialFix, 'bicycle');
+
+        const secondsToRun = startIn3D ? 2 : 1;
+        for (let second = 1; second <= secondsToRun; second++) {
+            frames.step(second * 1_000);
+            const nextFix = fixAt(second, second === 2 ? 180 : 90);
+            assert.equal(camera.updateNavigationVisualPosition(nextFix, nextFix), true);
+            for (let frame = 1; frame <= 60; frame++) {
+                const previousLatitude = map.getCenter().lat;
+                frames.step(second * 1_000 + frame * 1_000 / 60);
+                assert.equal(map.jumps.length, (second - 1) * 60 + frame);
+                const marker = markerPositions.at(-1);
+                assert.deepEqual(map.jumps.at(-1).center, [marker.longitude, marker.latitude]);
+                const stepMeters = (marker.latitude - previousLatitude) * 111_195;
+                assert.ok(stepMeters > 0 && stepMeters < 0.1);
+            }
+        }
+        if (startIn3D) assert.ok(map.getBearing() > 90);
+    });
+}
+
+test('la translation piétonne attend un déplacement supérieur à 0,5 m', (t) => {
+    const frames = mockAnimationFrames(t);
+    const { map, camera } = setup();
+    const initialFix = fix(Date.now() - 3_000);
+    camera.beginNavigationPositionTracking(initialFix, 'pedestrian');
+
+    for (const [seconds, meters, expectedJumps] of [[1, 0.49, 0], [2, 0.51, 1]]) {
+        frames.step(seconds * 1_000);
+        const nextFix = {
+            ...initialFix,
+            timestamp: initialFix.timestamp + seconds * 1_000,
+            latitude: initialFix.latitude + meters / 111_195,
+        };
+        assert.equal(camera.updateNavigationVisualPosition(nextFix, nextFix), true);
+        frames.step(seconds * 1_000 + 350);
+        assert.equal(map.jumps.length, expectedJumps);
+        assert.equal(frames.pending, 0);
+    }
+});
+
+test('les fixes vélo irréguliers restent synchronisés, y compris après une pause', (t) => {
+    const frames = mockAnimationFrames(t);
+    const { map, camera, markerPositions } = setup();
+    const initialFix = { ...fix(Date.now() - 6_000), heading: 90 };
+    camera.beginNavigationPositionTracking(initialFix, 'bicycle');
+
+    for (const [arrival, duration] of [[1_000, 1_000], [1_500, 500], [3_000, 1_200]]) {
+        frames.step(arrival);
+        const nextFix = {
+            ...initialFix,
+            timestamp: initialFix.timestamp + arrival,
+            latitude: initialFix.latitude + arrival * initialFix.speed / 111_195_000,
+        };
+        assert.equal(camera.updateNavigationVisualPosition(nextFix, nextFix), true);
+        const jumpsBefore = map.jumps.length;
+        frames.step(arrival + duration / 2);
+        assert.equal(map.jumps.length, jumpsBefore + 1);
+        const marker = markerPositions.at(-1);
+        assert.deepEqual(map.getCenter().toArray(), [marker.longitude, marker.latitude]);
+    }
+    frames.step(4_200);
+    assert.equal(frames.pending, 0);
+
+    const samePosition = { ...markerPositions.at(-1), timestamp: initialFix.timestamp + 4_500 };
+    const jumpsBefore = map.jumps.length;
+    assert.equal(camera.updateNavigationVisualPosition(samePosition, samePosition), true);
+    frames.step(4_500);
+    assert.equal(map.jumps.length, jumpsBefore);
+    assert.equal(frames.pending, 0);
+});
+
+test('le suivi vélo reprend sur la dernière position visuelle après un geste', (t) => {
+    const { map, camera, markerPositions, frames } = startInterpolation(t, { startIn3D: true, mode: 'bicycle' });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    map.emit('touchstart');
+    const jumpsBefore = map.jumps.length;
+    frames.step(2_000);
+    assert.equal(map.jumps.length, jumpsBefore);
+    assert.equal(frames.pending, 0);
+
+    map.emit('touchend');
+    t.mock.timers.tick(500);
+    assert.equal(camera.isFollowing(), false);
+    assert.equal(frames.pending, 0);
+    camera.setFollowing(true);
+    frames.step(2_017);
+    assert.equal(map.jumps.length, jumpsBefore + 1);
+    const marker = markerPositions.at(-1);
+    assert.deepEqual(map.getCenter().toArray(), [marker.longitude, marker.latitude]);
+});
+
 for (const mode of ['pedestrian', 'bicycle']) {
     for (const startIn3D of [false, true]) {
         const change = startIn3D ? '3D vers 2D' : '2D vers 3D';
@@ -692,4 +797,28 @@ test('l’arrêt de navigation pendant une bascule ne relance pas le RAF du marq
     assert.equal(markerPositions.length, markerFrameCount);
     assert.equal(map.jumps.length, jumpsBeforeStop);
     assert.equal(frames.pending, 0);
+});
+
+test('pendant une bascule, seul le nettoyage GPS retire la position de fond en attente', async () => {
+    const backgroundFix = { ...fix(), longitude: 2.001 };
+
+    for (const clear of ['clearNavigationVisualPosition', 'clearPendingPosition']) {
+        const { map, camera, session } = setup();
+        session.active = false;
+        const transition = camera.setView(true);
+        camera.followPosition(backgroundFix);
+        assert.equal(map.moves.length, 1);
+
+        camera[clear]();
+        map.endMovement();
+        assert.equal(await transition, true);
+        assert.equal(camera.isFollowing(), true);
+
+        if (clear === 'clearNavigationVisualPosition') {
+            assert.equal(map.moves.length, 2);
+            assert.deepEqual(map.moves[1].center, [backgroundFix.longitude, backgroundFix.latitude]);
+        } else {
+            assert.equal(map.moves.length, 1);
+        }
+    }
 });
