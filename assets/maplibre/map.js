@@ -119,6 +119,13 @@ function getCameraController() {
 }
 
 export function showUserMarker(map, position) {
+    if (!isNavigationActive && getCameraController()?.syncBackgroundPosition(position) === false) {
+        return;
+    }
+    renderUserMarker(map, position);
+}
+
+function renderUserMarker(map, position) {
     updateUserMarker(map, position, bicycleDiagnostics);
     showUserMarkerDirection(
         map,
@@ -323,8 +330,8 @@ export function createMap({ bicycleDiagnostics: diagnostics } = {}) {
         onViewModeChange: (is3D) => {
             viewModeControl?.updateMode(is3D);
         },
-        onNavigationPositionFrame: (position) => {
-            showUserMarker(map, position);
+        onVisualPositionFrame: (position) => {
+            renderUserMarker(map, position);
         },
         onCompassControlSuspended: (stopListening) => {
             hideUserMarkerCompass(map);
@@ -488,10 +495,7 @@ export function startBackgroundUserTracking(map) {
     }
 
     userTracking.start(
-        (position) => {
-            showUserMarker(map, position);
-            getCameraController()?.followPosition(position);
-        },
+        (position) => getCameraController()?.updateBackgroundPosition(position),
         (error) => {
             console.error('Erreur du suivi GPS :', error);
         },
@@ -500,6 +504,10 @@ export function startBackgroundUserTracking(map) {
 
 export function stopBackgroundUserTracking() {
     userTracking.stop();
+    // La session peut avoir déjà installé sa propre position visuelle.
+    if (!isNavigationActive) {
+        getCameraController()?.clearPendingPosition();
+    }
 }
 
 /**

@@ -1,20 +1,35 @@
 import { startWatchingPosition } from './geolocation.js';
 
-let backgroundPositionWatchId = null;
+let backgroundWatch = null;
 
 export function start(onPosition, onError) {
-    if (backgroundPositionWatchId !== null) {
+    if (backgroundWatch) {
         return;
     }
 
-    backgroundPositionWatchId = startWatchingPosition(onPosition, onError);
+    // Un ancien callback peut arriver après clearWatch, même si l'identifiant est réutilisé.
+    const watch = { id: null };
+    backgroundWatch = watch;
+    try {
+        watch.id = startWatchingPosition(
+            (position) => {
+                if (backgroundWatch === watch) onPosition?.(position);
+            },
+            (error) => {
+                if (backgroundWatch === watch) onError?.(error);
+            },
+        );
+    } finally {
+        if (watch.id === null) backgroundWatch = null;
+    }
 }
 
 export function stop() {
-    if (backgroundPositionWatchId === null) {
+    if (!backgroundWatch) {
         return;
     }
 
-    navigator.geolocation.clearWatch(backgroundPositionWatchId);
-    backgroundPositionWatchId = null;
+    const { id } = backgroundWatch;
+    backgroundWatch = null;
+    navigator.geolocation.clearWatch(id);
 }

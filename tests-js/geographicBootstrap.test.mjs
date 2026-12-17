@@ -106,9 +106,12 @@ async function createHarness(t, loadGeo, addressReady, { delayLocation = false }
     });
     const requests = [];
     const pendingLocations = [];
+    const frames = new Set();
     let locationRequests = 0;
     const globals = {
         document,
+        requestAnimationFrame(callback) { frames.add(callback); return callback; },
+        cancelAnimationFrame(callback) { frames.delete(callback); },
         window: { stations: [initialStation] },
         navigator: { geolocation: {
             getCurrentPosition(callback, onError, options) {
@@ -144,9 +147,10 @@ async function createHarness(t, loadGeo, addressReady, { delayLocation = false }
         __bootstrapMaplibre: {
             Map: MapDouble,
             Marker: class {
-                setLngLat() { return this; }
+                setLngLat([lng, lat]) { this.point = { lng, lat }; return this; }
+                getLngLat() { return this.point; }
                 setPopup() { return this; }
-                addTo() { return this; }
+                addTo(map) { map.marker = this; return this; }
             },
             Popup: class { setText() { return this; } },
         },
@@ -160,7 +164,7 @@ async function createHarness(t, loadGeo, addressReady, { delayLocation = false }
     }
 
     const url = pathToFileURL(join(directory, 'map.js'));
-    const [{ createMap }, { initSearch }, state] = await Promise.all([
+    const [{ createMap, startBackgroundUserTracking }, { initSearch }, state] = await Promise.all([
         import(url), import(new URL('search/search.js', url)), import(new URL('shared/state.js', url)),
     ]);
     t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -180,6 +184,7 @@ async function createHarness(t, loadGeo, addressReady, { delayLocation = false }
 
     return {
         map, results, locationButton, updateStationData, searchApi, requests, state, pendingLocations,
+        frames, startBackgroundUserTracking,
         get locationRequests() { return locationRequests; },
         async loadStyle() {
             map.emit('style.load');
@@ -318,6 +323,32 @@ test('loads both geographic layers after a shared retry of a transient failure',
 
 const loadContours = (url) => url.includes('arrondissements') ? arrondissement : commune;
 const gpsFix = { coords: { latitude: 48.801, longitude: 2.401 } };
+
+test('GPS search respects the background marker timeline without changing flyTo or results', async (t) => {
+    const app = await createHarness(t, loadContours, undefined, { delayLocation: true });
+    await app.loadStyle();
+    let onFix;
+    navigator.geolocation.watchPosition = (callback) => { onFix = callback; return 1; };
+    app.startBackgroundUserTracking(app.map);
+    const time = Date.now() - 3_000;
+    onFix({ coords: initialStation, timestamp: time });
+    onFix({ ...gpsFix, timestamp: time + 1_000 });
+    assert.equal(app.frames.size, 1);
+
+    await app.locate();
+    app.pendingLocations[0].callback({ ...gpsFix, timestamp: time + 500 });
+    await setImmediate();
+    assert.deepEqual(app.map.marker.getLngLat(), { lng: 2.4, lat: 48.8 });
+    assert.equal(app.frames.size, 1);
+    assert.deepEqual(app.map.flight, { center: [2.401, 48.801], zoom: 15 });
+    assert.match(app.results.innerHTML, /Votre position/);
+
+    await app.locate();
+    app.pendingLocations[1].callback({ coords: { longitude: 2.402, latitude: 48.802 }, timestamp: time + 2_000 });
+    await setImmediate();
+    assert.deepEqual(app.map.marker.getLngLat(), { lng: 2.402, lat: 48.802 });
+    assert.equal(app.frames.size, 0);
+});
 
 test('a later text query supersedes an in-flight GPS search', async (t) => {
     const app = await createHarness(t, loadContours, undefined, { delayLocation: true });

@@ -3,7 +3,7 @@ import {
     loadGeographicData,
     getStationsForZone,
 } from '../geography/zones.js';
-import { setUserFollowing } from '../map.js';
+import { setUserFollowing, showUserMarker } from '../map.js';
 import {
     subscribeToDisplayMode,
     subscribeToSelectedStation,
@@ -21,10 +21,7 @@ import {
 } from './locationSearch.js';
 import { geocodeCandidates } from './geocoding.js';
 import { findNearbyStations } from './nearbyStations.js';
-import {
-    requestUserPosition,
-    showUserMarker,
-} from '../location/geolocation.js';
+import { requestUserPosition } from '../location/geolocation.js';
 
 
 export async function initSearch(map) {

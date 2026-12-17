@@ -5,7 +5,7 @@ export function createCameraController(
     {
         onViewModeChange = () => {},
         onCompassControlSuspended = () => {},
-        onNavigationPositionFrame = () => {},
+        onVisualPositionFrame = () => {},
         shouldUseGpsHeading = () => true,
         bicycleDiagnostics,
     } = {},
@@ -24,16 +24,16 @@ export function createCameraController(
     let navigationOrientationHeading = null;
     let navigationMode = null;
     let isInitialRecenterPending = false;
-    let navigationCameraFrameId = null;
-    let navigationCameraFrameGeneration = 0;
-    let lastNavigationCameraFrameTime = null;
+    let visualFrameId = null;
+    let visualFrameGeneration = 0;
+    let lastVisualFrameTime = null;
     let isMouseCameraGestureActive = false;
-    let navigationVisualPosition = null;
-    let navigationVisualStartPosition = null;
-    let navigationVisualTargetPosition = null;
-    let navigationVisualStartTime = null;
-    let navigationVisualDuration = 0;
-    let lastNavigationVisualGpsTimestamp = null;
+    let visualPosition = null;
+    let visualStartPosition = null;
+    let visualTargetPosition = null;
+    let visualStartTime = null;
+    let visualDuration = 0;
+    let lastVisualGpsTimestamp = null;
 
     const MIN_HEADING_SPEED = 0.8;
     const HEADING_SMOOTHING_FACTOR = 0.6;
@@ -44,6 +44,7 @@ export function createCameraController(
     const MIN_NAVIGATION_POSITION_DURATION_MS = 80;
     const MAX_NAVIGATION_POSITION_DURATION_MS = 350;
     const MAX_BICYCLE_POSITION_DURATION_MS = 1200;
+    const BACKGROUND_POSITION_DURATION_MS = 450;
     const MAX_NAVIGATION_POSITION_AGE_MS = 10_000;
     const THREE_D_PITCH_THRESHOLD = 30;
 
@@ -118,7 +119,7 @@ export function createCameraController(
         function releaseCamera() {
             map.off('moveend', onMoveEnd);
             isCompassCameraPaused = false;
-            requestNavigationCameraFrame();
+            requestVisualFrame();
         }
         function onMoveEnd(event) {
             if (event.cameraTransition === cameraTransition) {
@@ -153,7 +154,7 @@ export function createCameraController(
             reachedTarget = await viewTransitionPromise;
         } else if (is3D !== nextIs3D) {
             isChangingView = true;
-            cancelNavigationCameraFrames();
+            cancelVisualFrames();
             is3D = nextIs3D;
             onCompassControlSuspended(!nextIs3D);
             bicycleDiagnostics?.setCameraState(is3D, isFollowingUser);
@@ -166,7 +167,7 @@ export function createCameraController(
                     duration: 700,
                     essential: true,
                 });
-                requestNavigationCameraFrame();
+                requestVisualFrame();
                 reachedTarget = await viewTransitionPromise;
             } finally {
                 isChangingView = false;
@@ -176,10 +177,10 @@ export function createCameraController(
                 if (pendingUserPosition) {
                     const position = pendingUserPosition;
                     pendingUserPosition = null;
-                    followPosition(position);
+                    applyFollowPosition(position);
                 }
 
-                requestNavigationCameraFrame();
+                requestVisualFrame();
             }
         }
 
@@ -213,7 +214,7 @@ export function createCameraController(
             onCompassControlSuspended(true);
         }
 
-        requestNavigationCameraFrame();
+        requestVisualFrame();
     }
 
     function isFollowing() {
@@ -251,19 +252,19 @@ export function createCameraController(
         return is3D && canFollowNavigationPosition();
     }
 
-    function cancelNavigationCameraFrames() {
-        navigationCameraFrameGeneration++;
+    function cancelVisualFrames() {
+        visualFrameGeneration++;
 
-        if (navigationCameraFrameId !== null) {
-            cancelAnimationFrame(navigationCameraFrameId);
-            navigationCameraFrameId = null;
+        if (visualFrameId !== null) {
+            cancelAnimationFrame(visualFrameId);
+            visualFrameId = null;
         }
 
-        lastNavigationCameraFrameTime = null;
+        lastVisualFrameTime = null;
     }
 
     function getNavigationCameraTargets() {
-        const position = navigationVisualPosition ?? lastGpsPosition;
+        const position = visualPosition ?? lastGpsPosition;
         const targetCenter = position
             ? [position.longitude, position.latitude]
             : map.getCenter().toArray();
@@ -275,8 +276,8 @@ export function createCameraController(
         return { targetCenter, targetBearing };
     }
 
-    function isNavigationVisualPositionAnimating() {
-        return navigationVisualStartTime !== null;
+    function isVisualPositionAnimating() {
+        return visualStartTime !== null;
     }
 
     function hasNavigationCameraWork() {
@@ -298,6 +299,83 @@ export function createCameraController(
         );
     }
 
+    function hasValidCoordinates(position) {
+        return (
+            Number.isFinite(position?.longitude) &&
+            Math.abs(position.longitude) <= 180 &&
+            Number.isFinite(position.latitude) &&
+            Math.abs(position.latitude) <= 90
+        );
+    }
+
+    function resetVisualPosition(position = null) {
+        visualPosition = position ? { ...position } : null;
+        visualStartPosition = null;
+        visualTargetPosition = null;
+        visualStartTime = null;
+        visualDuration = 0;
+    }
+
+    function sameCoordinates(current, position) {
+        return current !== null && current.longitude === position.longitude &&
+            current.latitude === position.latitude;
+    }
+
+    function setVisualTarget(position, duration) {
+        if (!visualPosition || sameCoordinates(visualPosition, position)) {
+            resetVisualPosition(position);
+            onVisualPositionFrame(visualPosition);
+        } else {
+            visualStartPosition = visualPosition;
+            visualTargetPosition = { ...position };
+            visualStartTime = performance.now();
+            visualDuration = duration;
+        }
+
+        requestVisualFrame();
+    }
+
+    function canSyncBackgroundPosition(position) {
+        return (
+            hasValidCoordinates(position) &&
+            Number.isFinite(position.timestamp) &&
+            position.timestamp > 0 &&
+            position.timestamp <= Date.now() &&
+            (lastVisualGpsTimestamp === null || position.timestamp >= lastVisualGpsTimestamp)
+        );
+    }
+
+    function syncBackgroundPosition(position) {
+        if (!canSyncBackgroundPosition(position)) return false;
+
+        pendingUserPosition = null;
+        cancelVisualFrames();
+        resetVisualPosition(position);
+        lastVisualGpsTimestamp = position.timestamp;
+        return true;
+    }
+
+    function updateBackgroundPosition(position) {
+        if (
+            !shouldUseGpsHeading() ||
+            !canSyncBackgroundPosition(position) ||
+            position.timestamp === lastVisualGpsTimestamp
+        ) {
+            return;
+        }
+
+        lastVisualGpsTimestamp = position.timestamp;
+        if (sameCoordinates(visualPosition, position)) {
+            if (isVisualPositionAnimating()) {
+                cancelVisualFrames();
+                resetVisualPosition(position);
+            }
+        } else if (!sameCoordinates(visualTargetPosition, position)) {
+            setVisualTarget(position, BACKGROUND_POSITION_DURATION_MS);
+        }
+        followPosition(position);
+    }
+
     function updateNavigationVisualPosition(gpsPosition, displayedPosition) {
         if (!gpsPosition || !displayedPosition || shouldUseGpsHeading()) {
             return false;
@@ -310,29 +388,19 @@ export function createCameraController(
             timestamp > 0 &&
             age >= 0 &&
             age <= MAX_NAVIGATION_POSITION_AGE_MS &&
-            Number.isFinite(gpsPosition.longitude) &&
-            gpsPosition.longitude >= -180 &&
-            gpsPosition.longitude <= 180 &&
-            Number.isFinite(gpsPosition.latitude) &&
-            gpsPosition.latitude >= -90 &&
-            gpsPosition.latitude <= 90 &&
-            Number.isFinite(displayedPosition.longitude) &&
-            displayedPosition.longitude >= -180 &&
-            displayedPosition.longitude <= 180 &&
-            Number.isFinite(displayedPosition.latitude) &&
-            displayedPosition.latitude >= -90 &&
-            displayedPosition.latitude <= 90;
+            hasValidCoordinates(gpsPosition) &&
+            hasValidCoordinates(displayedPosition);
 
         if (
             !hasValidGpsPosition ||
-            (lastNavigationVisualGpsTimestamp !== null &&
-                timestamp <= lastNavigationVisualGpsTimestamp)
+            (lastVisualGpsTimestamp !== null &&
+                timestamp <= lastVisualGpsTimestamp)
         ) {
             return false;
         }
 
-        const previousTimestamp = lastNavigationVisualGpsTimestamp;
-        lastNavigationVisualGpsTimestamp = timestamp;
+        const previousTimestamp = lastVisualGpsTimestamp;
+        lastVisualGpsTimestamp = timestamp;
         lastGpsPosition = gpsPosition;
         updateGpsNavigationHeading(gpsPosition);
         if (bicycleDiagnostics?.collecting) {
@@ -344,26 +412,11 @@ export function createCameraController(
             return true;
         }
 
-        const nextTarget = { ...displayedPosition };
-
-        if (!navigationVisualPosition) {
-            navigationVisualPosition = nextTarget;
-            navigationVisualStartPosition = null;
-            navigationVisualTargetPosition = null;
-            navigationVisualStartTime = null;
-            onNavigationPositionFrame(navigationVisualPosition);
-            requestNavigationCameraFrame();
-            return true;
-        }
-
-        navigationVisualStartPosition = navigationVisualPosition;
-        navigationVisualTargetPosition = nextTarget;
-        navigationVisualStartTime = performance.now();
         const gpsInterval =
             previousTimestamp === null
                 ? MIN_NAVIGATION_POSITION_DURATION_MS * 2
                 : timestamp - previousTimestamp;
-        navigationVisualDuration =
+        const duration =
             navigationMode === 'bicycle'
                 ? Math.max(
                       MIN_NAVIGATION_POSITION_DURATION_MS,
@@ -380,110 +433,90 @@ export function createCameraController(
                       ),
                   );
 
-        if (
-            navigationVisualStartPosition.longitude === nextTarget.longitude &&
-            navigationVisualStartPosition.latitude === nextTarget.latitude
-        ) {
-            navigationVisualPosition = nextTarget;
-            navigationVisualStartPosition = null;
-            navigationVisualTargetPosition = null;
-            navigationVisualStartTime = null;
-            onNavigationPositionFrame(navigationVisualPosition);
-        } else if (bicycleDiagnostics?.collecting) {
+        setVisualTarget(displayedPosition, duration);
+        if (isVisualPositionAnimating() && bicycleDiagnostics?.collecting) {
             bicycleDiagnostics.recordInterpolation(
-                navigationVisualStartTime,
-                navigationVisualDuration,
+                visualStartTime,
+                visualDuration,
                 gpsPosition.speed,
             );
         }
 
-        requestNavigationCameraFrame();
         return true;
     }
 
     function updateVisualPositionForFrame(timestamp) {
-        if (!isNavigationVisualPositionAnimating()) {
-            return navigationVisualPosition;
+        if (!isVisualPositionAnimating()) {
+            return visualPosition;
         }
 
-        const progress = Math.min(
-            1,
-            Math.max(
-                0,
-                (timestamp - navigationVisualStartTime) /
-                    navigationVisualDuration,
-            ),
-        );
+        const progress = Math.min(1, Math.max(0, (timestamp - visualStartTime) / visualDuration));
 
-        navigationVisualPosition = {
-            ...navigationVisualTargetPosition,
+        visualPosition = {
+            ...visualTargetPosition,
             longitude:
-                navigationVisualStartPosition.longitude +
-                (navigationVisualTargetPosition.longitude -
-                    navigationVisualStartPosition.longitude) *
-                    progress,
+                visualStartPosition.longitude +
+                (visualTargetPosition.longitude - visualStartPosition.longitude) * progress,
             latitude:
-                navigationVisualStartPosition.latitude +
-                (navigationVisualTargetPosition.latitude -
-                    navigationVisualStartPosition.latitude) *
-                    progress,
+                visualStartPosition.latitude +
+                (visualTargetPosition.latitude - visualStartPosition.latitude) * progress,
         };
 
-        onNavigationPositionFrame(navigationVisualPosition);
+        onVisualPositionFrame(visualPosition);
 
         if (progress >= 1) {
             if (bicycleDiagnostics?.collecting) bicycleDiagnostics.endInterpolation(timestamp);
-            navigationVisualStartPosition = null;
-            navigationVisualTargetPosition = null;
-            navigationVisualStartTime = null;
+            visualStartPosition = null;
+            visualTargetPosition = null;
+            visualStartTime = null;
         }
 
-        return navigationVisualPosition;
+        return visualPosition;
     }
 
-    function requestNavigationCameraFrame() {
+    function requestVisualFrame() {
         if (
-            !isNavigationVisualPositionAnimating() &&
+            !isVisualPositionAnimating() &&
             !hasNavigationCameraWork()
         ) {
             return;
         }
 
-        if (navigationCameraFrameId !== null) {
+        if (visualFrameId !== null) {
             return;
         }
 
-        const frameGeneration = navigationCameraFrameGeneration;
+        const frameGeneration = visualFrameGeneration;
 
-        navigationCameraFrameId = requestAnimationFrame((timestamp) => {
-            if (frameGeneration !== navigationCameraFrameGeneration) {
+        visualFrameId = requestAnimationFrame((timestamp) => {
+            if (frameGeneration !== visualFrameGeneration) {
                 return;
             }
 
-            navigationCameraFrameId = null;
+            visualFrameId = null;
 
             const isInterpolatingBicyclePosition =
                 navigationMode === 'bicycle' &&
-                isNavigationVisualPositionAnimating();
+                isVisualPositionAnimating();
             if (isInterpolatingBicyclePosition && bicycleDiagnostics?.collecting) {
-                bicycleDiagnostics.recordRaf(timestamp, lastNavigationCameraFrameTime);
+                bicycleDiagnostics.recordRaf(timestamp, lastVisualFrameTime);
             }
-            const visualPosition = updateVisualPositionForFrame(timestamp);
+            const framePosition = updateVisualPositionForFrame(timestamp);
 
             const elapsed =
-                lastNavigationCameraFrameTime === null
+                lastVisualFrameTime === null
                     ? 1000 / 60
-                    : timestamp - lastNavigationCameraFrameTime;
+                    : timestamp - lastVisualFrameTime;
             const frameDelta = Math.min(
                 Math.max(elapsed, 0),
                 MAX_NAVIGATION_FRAME_DELTA_MS,
             );
 
-            lastNavigationCameraFrameTime = timestamp;
+            lastVisualFrameTime = timestamp;
 
-            const bearingAlpha =
-                1 - Math.exp(-frameDelta / NAVIGATION_BEARING_SMOOTHING_MS);
             if (canFollowNavigationPosition()) {
+                const bearingAlpha =
+                    1 - Math.exp(-frameDelta / NAVIGATION_BEARING_SMOOTHING_MS);
                 const { targetCenter, targetBearing } =
                     getNavigationCameraTargets();
                 const currentCenter = map.getCenter();
@@ -517,10 +550,10 @@ export function createCameraController(
                     bicycleDiagnostics?.countCameraMove();
                     map.jumpTo(
                         {
-                            center: visualPosition
+                            center: framePosition
                                 ? [
-                                      visualPosition.longitude,
-                                      visualPosition.latitude,
+                                      framePosition.longitude,
+                                      framePosition.latitude,
                                   ]
                                 : targetCenter,
                             bearing: nextBearing,
@@ -534,13 +567,13 @@ export function createCameraController(
             }
 
             if (
-                frameGeneration === navigationCameraFrameGeneration &&
-                (isNavigationVisualPositionAnimating() ||
+                frameGeneration === visualFrameGeneration &&
+                (isVisualPositionAnimating() ||
                     hasNavigationCameraWork())
             ) {
-                requestNavigationCameraFrame();
+                requestVisualFrame();
             } else {
-                lastNavigationCameraFrameTime = null;
+                lastVisualFrameTime = null;
             }
         });
     }
@@ -550,13 +583,10 @@ export function createCameraController(
         mode = 'pedestrian',
     ) {
         isInitialRecenterPending = false;
-        cancelNavigationCameraFrames();
-        navigationVisualStartPosition = null;
-        navigationVisualTargetPosition = null;
-        navigationVisualStartTime = null;
-        navigationVisualDuration = 0;
-        navigationVisualPosition = null;
-        lastNavigationVisualGpsTimestamp = null;
+        cancelVisualFrames();
+        pendingUserPosition = null;
+        resetVisualPosition();
+        lastVisualGpsTimestamp = null;
         navigationOrientationHeading = null;
         navigationMode = mode === 'bicycle' ? 'bicycle' : 'pedestrian';
 
@@ -569,16 +599,11 @@ export function createCameraController(
             initialPosition.timestamp > 0 &&
             age >= 0 &&
             age <= MAX_NAVIGATION_POSITION_AGE_MS &&
-            Number.isFinite(initialPosition.longitude) &&
-            initialPosition.longitude >= -180 &&
-            initialPosition.longitude <= 180 &&
-            Number.isFinite(initialPosition.latitude) &&
-            initialPosition.latitude >= -90 &&
-            initialPosition.latitude <= 90
+            hasValidCoordinates(initialPosition)
         ) {
-            navigationVisualPosition = { ...initialPosition };
+            visualPosition = { ...initialPosition };
             lastGpsPosition = initialPosition;
-            lastNavigationVisualGpsTimestamp = initialPosition.timestamp;
+            lastVisualGpsTimestamp = initialPosition.timestamp;
             updateGpsNavigationHeading(initialPosition);
         }
     }
@@ -601,7 +626,7 @@ export function createCameraController(
         }
 
         // Keep the active RAF/interpolation state; only the orientation policy changes.
-        requestNavigationCameraFrame();
+        requestVisualFrame();
 
         return navigationOrientationHeading;
     }
@@ -616,15 +641,11 @@ export function createCameraController(
             lastStableHeading = null;
         }
 
-        navigationVisualStartPosition = null;
-        navigationVisualTargetPosition = null;
-        navigationVisualStartTime = null;
-        navigationVisualDuration = 0;
-        navigationVisualPosition = null;
-        lastNavigationVisualGpsTimestamp = null;
+        resetVisualPosition();
+        lastVisualGpsTimestamp = null;
         navigationOrientationHeading = null;
         navigationMode = null;
-        cancelNavigationCameraFrames();
+        cancelVisualFrames();
     }
 
     function updateFromCompass(reading) {
@@ -670,7 +691,7 @@ export function createCameraController(
 
         if (!shouldUseGpsHeading()) {
             navigationOrientationHeading = lastStableHeading;
-            requestNavigationCameraFrame();
+            requestVisualFrame();
             return true;
         }
 
@@ -693,6 +714,12 @@ export function createCameraController(
         displayedPosition = position,
         { preserveInterpolation = false } = {},
     ) {
+        const useBackgroundTarget = shouldUseGpsHeading() && !canSyncBackgroundPosition(position);
+        if (useBackgroundTarget) {
+            // Le watch a pu dépasser la réponse GPS ponctuelle pendant le recentrage.
+            position = visualTargetPosition ?? visualPosition;
+            displayedPosition = position;
+        }
         if (!position) {
             return;
         }
@@ -704,7 +731,7 @@ export function createCameraController(
         }
         if (preserveInterpolation) {
             // Le marqueur peut déjà interpoler un fix reçu pendant la bascule 3D.
-            displayedPosition = navigationVisualPosition ?? displayedPosition;
+            displayedPosition = visualPosition ?? displayedPosition;
         } else if (!shouldUseGpsHeading()) {
             const age = Date.now() - position.timestamp;
             const isFreshNavigationPosition =
@@ -712,17 +739,13 @@ export function createCameraController(
                 position.timestamp > 0 &&
                 age >= 0 &&
                 age <= MAX_NAVIGATION_POSITION_AGE_MS &&
-                (lastNavigationVisualGpsTimestamp === null ||
-                    position.timestamp >= lastNavigationVisualGpsTimestamp);
+                (lastVisualGpsTimestamp === null ||
+                    position.timestamp >= lastVisualGpsTimestamp);
 
             if (isFreshNavigationPosition) {
-                navigationVisualPosition = { ...displayedPosition };
-                navigationVisualStartPosition = null;
-                navigationVisualTargetPosition = null;
-                navigationVisualStartTime = null;
-                navigationVisualDuration = 0;
-                lastNavigationVisualGpsTimestamp = position.timestamp;
-                onNavigationPositionFrame(navigationVisualPosition);
+                resetVisualPosition(displayedPosition);
+                lastVisualGpsTimestamp = position.timestamp;
+                onVisualPositionFrame(visualPosition);
             }
         }
         onCompassControlSuspended();
@@ -731,7 +754,7 @@ export function createCameraController(
         isCameraInteractionActive = false;
 
         setFollowing(true);
-        cancelNavigationCameraFrames();
+        if (!useBackgroundTarget) cancelVisualFrames();
 
         const transition = animateCamera({
             center: [displayedPosition.longitude, displayedPosition.latitude],
@@ -741,7 +764,7 @@ export function createCameraController(
             essential: true,
         });
         if (preserveInterpolation) {
-            requestNavigationCameraFrame();
+            requestVisualFrame();
         }
         return transition;
     }
@@ -749,14 +772,16 @@ export function createCameraController(
     function followPosition(position) {
         if (!position) return;
 
-        if (!isFollowingUser) return;
-
         if (isChangingView) {
-            pendingUserPosition = position;
+            if (isFollowingUser) pendingUserPosition = position;
             return;
         }
 
-        if (isCompassCameraPaused) {
+        applyFollowPosition(position);
+    }
+
+    function applyFollowPosition(position) {
+        if (!isFollowingUser || isCompassCameraPaused) {
             return;
         }
 
@@ -786,13 +811,13 @@ export function createCameraController(
         lastGpsPosition = position;
 
         if (is3D && !shouldUseGpsHeading()) {
-            requestNavigationCameraFrame();
+            requestVisualFrame();
             return;
         }
 
         const cameraOptions = {
             center: [position.longitude, position.latitude],
-            duration: 450,
+            duration: BACKGROUND_POSITION_DURATION_MS,
             essential: true,
         };
 
@@ -818,7 +843,7 @@ export function createCameraController(
         function suspendCameraControl() {
             cameraInteractionId++;
             clearTimeout(cameraResumeTimeout);
-            cancelNavigationCameraFrames();
+            cancelVisualFrames();
 
             console.log('Suspension caméra déclenchée', {
                 following: isFollowingUser,
@@ -834,16 +859,16 @@ export function createCameraController(
 
             cameraResumeTimeout = setTimeout(() => {
                 isCameraInteractionActive = false;
-                requestNavigationCameraFrame();
+                requestVisualFrame();
             }, 500);
         }
 
         function pauseNavigationCameraForMouseDown() {
             isInitialRecenterPending = false;
             isMouseCameraGestureActive = true;
-            cancelNavigationCameraFrames();
+            cancelVisualFrames();
             onCompassControlSuspended();
-            requestNavigationCameraFrame();
+            requestVisualFrame();
         }
 
         function resumeNavigationCameraAfterMouseUp() {
@@ -853,7 +878,7 @@ export function createCameraController(
 
             isMouseCameraGestureActive = false;
             scheduleCameraResume();
-            requestNavigationCameraFrame();
+            requestVisualFrame();
         }
 
         const canvasContainer = map.getCanvasContainer();
@@ -935,6 +960,8 @@ export function createCameraController(
         beginNavigationPositionTracking,
         setNavigationMode,
         updateNavigationVisualPosition,
+        updateBackgroundPosition,
+        syncBackgroundPosition,
         clearNavigationVisualPosition,
         recenterOnNextNavigationFix,
         recenter,
