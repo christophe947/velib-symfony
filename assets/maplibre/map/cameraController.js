@@ -767,9 +767,10 @@ export function createCameraController(
             position.speed >= MIN_HEADING_SPEED;
 
         // Distance entre le centre de la carte et la position GPS.
-        const distanceToUser = map
-            .getCenter()
-            .distanceTo([position.longitude, position.latitude]);
+        const distanceToUser = calculateDistanceBetweenCoordinates(
+            map.getCenter().toArray(),
+            [position.longitude, position.latitude],
+        );
 
         /*
          * En 3D, lorsque le cap GPS n'est pas fiable

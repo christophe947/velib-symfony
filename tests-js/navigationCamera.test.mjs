@@ -14,6 +14,7 @@ const geometrySource = await readFile(
     'utf8',
 );
 const geometryUrl = `data:text/javascript;base64,${Buffer.from(geometrySource).toString('base64')}`;
+const { calculateDistanceBetweenCoordinates } = await import(geometryUrl);
 const { createCameraController } = await import(
     `data:text/javascript;base64,${Buffer.from(cameraSource.replace('../geography/geometry.js', geometryUrl)).toString('base64')}`
 );
@@ -787,6 +788,31 @@ test('l’arrêt de navigation pendant une bascule ne relance pas le RAF du marq
     assert.equal(map.jumps.length, jumpsBeforeStop);
     assert.equal(frames.pending, 0);
 });
+
+for (const [view, heading, meters, shouldMove] of [
+    ['3D', null, 2.9, false],
+    ['3D', null, 3, true],
+    ['3D', null, 3.1, true],
+    ['3D', 90, 2.9, true],
+    ['2D', null, 2.9, true],
+]) {
+    const headingLabel = heading === null ? 'cap non fiable' : 'cap fiable';
+    test(`suivi de fond en ${view} à ${meters} m avec un ${headingLabel}`, () => {
+        const { map, camera, session } = setup({ startIn3D: view === '3D' });
+        session.active = false;
+        map.center = [0, 0];
+        // À l’équateur, cet écart de longitude produit exactement 3 m pour le cas limite.
+        const longitude = meters * 180 / (Math.PI * 6_371_000);
+        const target = [longitude, 0];
+        if (meters === 3) {
+            assert.equal(calculateDistanceBetweenCoordinates(map.getCenter().toArray(), target), 3);
+        }
+
+        camera.followPosition({ ...fix(), longitude, latitude: 0, heading });
+
+        assert.deepEqual(map.moves.map(({ center }) => center), shouldMove ? [target] : []);
+    });
+}
 
 test('pendant une bascule, seul le nettoyage GPS retire la position de fond en attente', async () => {
     const backgroundFix = { ...fix(), longitude: 2.001 };
