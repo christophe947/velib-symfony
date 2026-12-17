@@ -1,6 +1,8 @@
 {% extends 'base.html.twig' %}
 
-{% block title %}MapLibre Prototype{% endblock %}
+{% block title %}Carte Vélib à Paris et en banlieue – Vélib Tracker{% endblock %}
+
+{% block meta_description %}Trouvez un Vélib électrique ou mécanique près de vous, consultez les places disponibles et calculez votre itinéraire à pied ou à vélo à Paris et en banlieue.{% endblock %}
 
 {% block body_class %}maplibre-page{% endblock %}
 
@@ -48,11 +50,11 @@
 
         </div>
 
-        <div id="station-data-status" class="station-data-status" role="status" aria-live="polite" hidden></div>
+        <div id="station-data-status" class="station-data-status" role="status" aria-live="polite" hidden data-nosnippet></div>
 
         <div id="map-search-results"></div>
 
-        <div id="map-style-fallback" class="map-style-fallback" role="status" hidden>
+        <div id="map-style-fallback" class="map-style-fallback" role="status" hidden data-nosnippet>
             Le fond cartographique est indisponible. La recherche des stations reste utilisable.
         </div>
 
