@@ -64,6 +64,106 @@
     overflow: hidden;
 }
 
+/* Présentation du service */
+#map-info-button,
+#map-info button {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: #11643f;
+}
+
+#map-info-button {
+    position: fixed;
+    z-index: 3;
+    right: 12px;
+    bottom: 52px;
+}
+
+#map-info-button svg {
+    filter: drop-shadow(0 1px 3px rgb(0 0 0 / 28%));
+}
+
+/* Le coin MapLibre se redimensionne quand les crédits se replient. */
+@supports (right: anchor(--credits left)) {
+    #maplibre-map .maplibregl-ctrl-bottom-right {
+        anchor-name: --credits;
+    }
+
+    #map-info-button {
+        right: anchor(--credits left, 12px);
+        bottom: 0;
+    }
+}
+
+/* Cupertino peut rester monté après une rotation en paysage. */
+body:has(.cupertino-pane-wrapper #maplibre-station-panel) #map-info-button {
+    right: max(12px, env(safe-area-inset-right));
+    bottom: calc(var(--station-pane-bottom, 100px) + 10px);
+}
+
+@media (max-height: 350px) {
+    body:has(.cupertino-pane-wrapper #maplibre-station-panel) #map-info-button {
+        right: 68px;
+    }
+}
+
+#map-info {
+    width: min(390px, 100% - 32px);
+    max-height: calc(100dvh - 112px);
+    margin: auto;
+    padding: 22px;
+    border: 0;
+    border-radius: 18px;
+    background: rgb(255 255 255 / 97%);
+    box-shadow: 0 8px 32px rgb(0 0 0 / 20%);
+    color: #212529;
+    font-size: 0.9375rem;
+    overflow: auto;
+    overscroll-behavior: contain;
+}
+
+#map-info button {
+    float: right;
+    margin: -10px -10px 0 4px;
+    font-size: 1.5rem;
+}
+
+#map-info-title {
+    font-size: 1.125rem;
+    font-weight: 700;
+    margin-bottom: 16px;
+}
+
+#map-info a {
+    color: #11643f;
+    font-weight: 600;
+}
+
+#map-info small {
+    display: block;
+    margin-top: 12px;
+    color: #495057;
+}
+
+#map-info-button:focus-visible,
+#map-info :focus-visible {
+    outline: 3px solid #11643f;
+    outline-offset: 2px;
+}
+
+@supports not selector(:popover-open) {
+    #map-info-button,
+    #map-info {
+        display: none;
+    }
+}
+
 .user-location-marker {
     position: relative;
     width: 20px;

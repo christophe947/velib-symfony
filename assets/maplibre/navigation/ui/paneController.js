@@ -120,6 +120,7 @@ export function createPaneController(
         }
 
         pane.settings.breaks.bottom.height = height;
+        document.documentElement.style.setProperty('--station-pane-bottom', `${height}px`);
 
         await pane.breakpoints.buildBreakpoints(pane.settings.breaks, 0, false);
     }

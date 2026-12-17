@@ -15,7 +15,33 @@
 
 {% block body %}
 
+    <h1 class="visually-hidden">Carte Vélib à Paris et en banlieue</h1>
+
     <div id="maplibre-map"></div>
+
+    <button type="button" id="map-info-button" popovertarget="map-info"
+            aria-label="À propos de Vélib Tracker">
+        <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+            <circle cx="14" cy="14" r="13" fill="white" fill-opacity=".96"/>
+            <circle cx="14" cy="9" r="1.6" fill="currentColor"/>
+            <path d="M14 14v6" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
+        </svg>
+    </button>
+
+    <section id="map-info" popover="auto" aria-labelledby="map-info-title">
+        <button type="button" popovertarget="map-info" popovertargetaction="hide"
+                aria-label="Fermer la présentation" autofocus>×</button>
+        <h2 id="map-info-title">À propos de Vélib Tracker</h2>
+
+        <p>Vélib Tracker vous permet de trouver facilement un Vélib mécanique ou électrique
+            à Paris et dans les communes desservies de la métropole.</p>
+        <p>Consultez les disponibilités des vélos et des places libres, recherchez une station
+            près de vous et préparez vos itinéraires à pied ou à vélo.</p>
+        <p>Profitez d'une carte interactive et d'un guidage GPS pour faciliter vos déplacements quotidiens.</p>
+
+        <a href="{{ path('app_stations') }}">Consulter la liste des stations Vélib</a>
+        <small>Vélib Tracker est un service indépendant et non officiel.</small>
+    </section>
 
     <div id="map-search">
 
