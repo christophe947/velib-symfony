@@ -51,6 +51,34 @@ function getCompassHeading(event) {
     return normalizeHeading(heading);
 }
 
+export function requestCompassPermission() {
+    const orientation = window.DeviceOrientationEvent;
+    if (!orientation) {
+        return Promise.reject(new Error('Le capteur d’orientation n’est pas disponible.'));
+    }
+    if (hasCompassAccess || typeof orientation.requestPermission !== 'function') {
+        hasCompassAccess = true;
+        return Promise.resolve();
+    }
+
+    try {
+        // Lance la demande dans le geste utilisateur et partage son résultat.
+        permissionRequest ??= orientation.requestPermission()
+            .then((permission) => {
+                if (permission !== 'granted') {
+                    throw new Error('L’autorisation du capteur a été refusée.');
+                }
+                hasCompassAccess = true;
+            })
+            .finally(() => {
+                permissionRequest = null;
+            });
+        return permissionRequest;
+    } catch (error) {
+        return Promise.reject(error);
+    }
+}
+
 /**
  * Démarre l'écoute du capteur d'orientation.
  */
@@ -79,22 +107,10 @@ export async function startCompass(onReading, onError, canActivate = () => true)
     try {
         // Demande la permission si le navigateur l'exige.
         if (
-            typeof DeviceOrientationEvent.requestPermission === 'function' &&
+            typeof window.DeviceOrientationEvent?.requestPermission === 'function' &&
             !hasCompassAccess
         ) {
-            // Lance la demande dans le geste utilisateur et partage son résultat.
-            permissionRequest ??= DeviceOrientationEvent.requestPermission()
-                .then((permission) => {
-                    if (permission !== 'granted') {
-                        throw new Error('L’autorisation du capteur a été refusée.');
-                    }
-
-                    hasCompassAccess = true;
-                })
-                .finally(() => {
-                    permissionRequest = null;
-                });
-            await permissionRequest;
+            await requestCompassPermission();
 
             if (requestId !== compassRequestId || !canActivate()) {
                 return;
@@ -171,4 +187,8 @@ export function stopCompass() {
 
 export function canReactivateCompass() {
     return hasCompassAccess;
+}
+
+export function getCompassRequestId() {
+    return compassRequestId;
 }

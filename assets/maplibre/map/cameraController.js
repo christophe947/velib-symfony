@@ -4,7 +4,6 @@ export function createCameraController(
     map,
     {
         onViewModeChange = () => {},
-        onCompassActivationRequested = async () => {},
         onCompassControlSuspended = () => {},
         onNavigationPositionFrame = () => {},
         shouldUseGpsHeading = () => true,
@@ -153,11 +152,10 @@ export function createCameraController(
             // Respecte la transition déjà demandée, même si sa vue est différente.
             reachedTarget = await viewTransitionPromise;
         } else if (is3D !== nextIs3D) {
-            const mayActivateCompass = shouldUseGpsHeading();
             isChangingView = true;
             cancelNavigationCameraFrames();
-            onCompassControlSuspended();
             is3D = nextIs3D;
+            onCompassControlSuspended(!nextIs3D);
             bicycleDiagnostics?.setCameraState(is3D, isFollowingUser);
             onViewModeChange(is3D);
 
@@ -179,12 +177,6 @@ export function createCameraController(
                     const position = pendingUserPosition;
                     pendingUserPosition = null;
                     followPosition(position);
-                }
-
-                if (mayActivateCompass && is3D && isFollowingUser) {
-                    Promise.resolve(onCompassActivationRequested()).catch((error) => {
-                        console.error('Impossible d’activer la boussole :', error);
-                    });
                 }
 
                 requestNavigationCameraFrame();
@@ -218,7 +210,7 @@ export function createCameraController(
 
         if (!enabled) {
             isInitialRecenterPending = false;
-            onCompassControlSuspended();
+            onCompassControlSuspended(true);
         }
 
         requestNavigationCameraFrame();
@@ -226,6 +218,10 @@ export function createCameraController(
 
     function isFollowing() {
         return isFollowingUser;
+    }
+
+    function isIn3D() {
+        return is3D;
     }
 
     function getInteractionId() {
@@ -930,6 +926,7 @@ export function createCameraController(
         ensure2DView,
         setFollowing,
         isFollowing,
+        isIn3D,
         getInteractionId,
         canUseCompass,
         getNavigationOrientationHeading,

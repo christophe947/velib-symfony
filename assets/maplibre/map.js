@@ -16,7 +16,10 @@ import {
 import * as userTracking from './location/userTracking.js';
 import {
     canReactivateCompass,
+    getCompassRequestId,
+    requestCompassPermission,
     startCompass,
+    stopCompass,
 } from './navigation/compass.js';
 import { createCameraController } from './map/cameraController.js';
 import {
@@ -57,8 +60,9 @@ let viewModeControl = null;
  * Contrôle permettant de basculer entre les vues 2D et 3D.
  */
 class ViewModeControl {
-    constructor(cameraController) {
+    constructor(cameraController, isRecentering) {
         this.cameraController = cameraController;
+        this.isRecentering = isRecentering;
     }
 
     onAdd(map) {
@@ -75,7 +79,15 @@ class ViewModeControl {
         this.updateMode(false);
 
         this.button.addEventListener('click', () => {
-            this.cameraController.setView().catch((error) => {
+            const camera = this.cameraController;
+            const shouldRequestCompass =
+                !camera.isIn3D() && (camera.isFollowing() || this.isRecentering());
+            const activateCompassAfterMove = shouldRequestCompass
+                ? prepareBackgroundCompass(this.map, true)
+                : undefined;
+            const movement = camera.setView();
+            activateCompassAfterMove?.(movement);
+            movement.catch((error) => {
                 console.error('La transition de vue a échoué :', error);
             });
         });
@@ -199,6 +211,9 @@ class RecenterControl {
             this.button.disabled = true;
 
             try {
+                const activateCompassAfterMove = prepareBackgroundCompass(
+                    this.map, getCameraController()?.isIn3D(),
+                );
                 // Récupère la position avec la fonction déjà utilisée
                 // par le système de navigation.
                 const userPosition = await requestUserPosition();
@@ -206,7 +221,8 @@ class RecenterControl {
                 // Affiche le marqueur de position.
                 showUserMarker(this.map, userPosition);
 
-                recenterOnUser(this.map, userPosition);
+                const movement = recenterOnUser(this.map, userPosition);
+                activateCompassAfterMove?.(movement);
 
                 startBackgroundUserTracking(this.map);
 
@@ -310,22 +326,20 @@ export function createMap({ bicycleDiagnostics: diagnostics } = {}) {
         onNavigationPositionFrame: (position) => {
             showUserMarker(map, position);
         },
-        onCompassControlSuspended: () => {
+        onCompassControlSuspended: (stopListening) => {
             hideUserMarkerCompass(map);
-        },
-        onCompassActivationRequested: async () => {
-            if (!isNavigationActive) {
-                await activateCompass(map);
+            if (stopListening && !isNavigationActive) {
+                stopCompass();
             }
         },
         shouldUseGpsHeading: () => !isNavigationActive,
     });
 
-    // Bouton de changement de vue 2D / 3D.
-    map.addControl(new ViewModeControl(cameraController), 'top-right');
-
     const recenterControl = new RecenterControl();
-
+    map.addControl(
+        new ViewModeControl(cameraController, () => recenterControl.button?.disabled),
+        'top-right',
+    );
     map.addControl(recenterControl, 'top-right');
 
     cameraController.initManualCameraControl();
@@ -504,6 +518,34 @@ export function clearNavigationMap(map) {
     clearRouteLayer(map);
 
     return wasFollowingUser;
+}
+
+// Prépare la permission pendant le clic et vérifie le contexte après le mouvement.
+function prepareBackgroundCompass(map, mayRequestPermission) {
+    const camera = getCameraController();
+    if (!map || isNavigationActive || !camera) return;
+
+    const requestId = getCompassRequestId();
+    const permission = mayRequestPermission
+        ? requestCompassPermission().then(() => true, (error) => {
+            console.error('Impossible d’autoriser la boussole :', error);
+            return false;
+        })
+        : true;
+
+    return async (movement) => {
+        try {
+            const [reachedTarget, granted] = await Promise.all([movement, permission]);
+            if (
+                reachedTarget && granted && getCameraController() === camera &&
+                getCompassRequestId() === requestId
+            ) {
+                await reactivateCompassIfEligible(map);
+            }
+        } catch (error) {
+            console.error('Impossible d’activer la boussole :', error);
+        }
+    };
 }
 
 export async function activateCompass(

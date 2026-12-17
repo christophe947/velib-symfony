@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
@@ -7,7 +8,7 @@ const source = await readFile(new URL('../assets/maplibre/navigation/compass.js'
 const moduleUrl = `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
 let moduleId = 0;
 
-async function createHarness(t) {
+async function createHarness(t, { canRequestPermission = () => true } = {}) {
     const permissions = [];
     const listeners = new Map([
         ['deviceorientation', new Set()],
@@ -15,6 +16,9 @@ async function createHarness(t) {
     ]);
     const DeviceOrientationEvent = {
         requestPermission() {
+            if (!canRequestPermission()) {
+                return Promise.reject(new Error('A user gesture is required'));
+            }
             return new Promise((resolve) => permissions.push(resolve));
         },
     };
@@ -166,6 +170,264 @@ function fromSource(source, start, end) {
     assert.ok(first >= 0 && last > first, start);
     return source.slice(first, last);
 }
+
+const geometrySource = await readFile(new URL('../assets/maplibre/geography/geometry.js', import.meta.url), 'utf8');
+const geometryUrl = `data:text/javascript;base64,${Buffer.from(geometrySource).toString('base64')}`;
+const cameraSource = await readFile(new URL('../assets/maplibre/map/cameraController.js', import.meta.url), 'utf8');
+const { createCameraController } = await import(
+    `data:text/javascript;base64,${Buffer.from(cameraSource.replace('../geography/geometry.js', geometryUrl)).toString('base64')}`
+);
+
+async function createBackgroundCompassHarness(t) {
+    let handlingClick = false;
+    const compass = await createHarness(t, { canRequestPermission: () => handlingClick });
+    t.mock.method(console, 'error', () => {});
+    const noop = () => {};
+    const controls = [];
+    const readings = [];
+    const gps = [];
+    const position = { longitude: 2, latitude: 48, timestamp: Date.now() };
+    class MapDouble extends EventEmitter {
+        pitch = 0;
+        movement = null;
+        addControl(control) { controls.push(control); control.onAdd(this); }
+        addSource() {}
+        moveLayer() {}
+        getCanvasContainer() { return { addEventListener: noop, ownerDocument: { addEventListener: noop } }; }
+        getPitch() { return this.pitch; }
+        getBearing() { return 0; }
+        getCenter() { return { toArray: () => [2, 48] }; }
+        easeTo(options, event = {}) {
+            this.stop();
+            this.movement = { options, event };
+            this.emit('movestart', event);
+        }
+        stop() {
+            if (this.movement) {
+                const { event } = this.movement;
+                this.movement = null;
+                this.emit('moveend', event);
+            }
+        }
+        finishMovement() {
+            assert.ok(this.movement);
+            this.pitch = this.movement.options.pitch ?? this.pitch;
+            this.emit('pitch');
+            this.stop();
+        }
+    }
+    const api = runInNewContext(
+        fromSource(mapSource, 'let isNavigationActive').replace(/^export /gm, '') +
+        '\n({ createMap, activateCompass, reactivateCompassIfEligible, setNavigationActive, clearNavigationMap, setUserFollowing })',
+        {
+            ...compass, console, window, setTimeout, clearTimeout, createCameraController,
+            maplibregl: { Map: MapDouble }, STYLE_URL: '',
+            document: {
+                createElement: () => ({
+                    setAttribute: noop, appendChild: noop,
+                    addEventListener(type, handler) { this[type] = handler; },
+                }),
+            },
+            requestUserPosition: () => new Promise((resolve) => gps.push(() => resolve(position))),
+            userTracking: { start: noop, stop: noop }, updateUserMarker: noop,
+            showUserMarkerDirection: noop, showUserMarkerCompass: (_, heading) => readings.push(heading),
+            hideUserMarkerCompass: noop, setUserMarkerNavigationMode: noop, clearRouteLayer: noop,
+            stationsToGeoJSON: noop, addStationLayer: noop, addCommuneLayer: noop, addZoneLayer: noop,
+            loadGeographicData: async () => ({}),
+        },
+    );
+    const { map, styleReady } = api.createMap();
+    map.emit('style.load');
+    await styleReady;
+    const [view, recenter] = controls;
+    function gesture(action) {
+        handlingClick = true;
+        try { return action(); } finally { handlingClick = false; }
+    }
+    return {
+        ...compass, ...api, map, readings, gps, camera: view.cameraController,
+        gesture,
+        changeView: () => gesture(() => view.button.click()),
+        recenter: () => gesture(() => recenter.button.click()),
+        async finishMovement() { map.finishMovement(); await new Promise(setImmediate); },
+    };
+}
+
+for (const recenterFirst of [true, false]) {
+    const order = recenterFirst ? 'recentrage puis 3D' : '3D puis recentrage';
+    test(`première boussole hors navigation (${order}) demandée pendant le second geste`, async (t) => {
+        const app = await createBackgroundCompassHarness(t);
+        assert.equal(app.permissions.length, 0);
+        app.assertListeners(0);
+
+        let recentered;
+        if (recenterFirst) {
+            recentered = app.recenter();
+            assert.equal(app.permissions.length, 0);
+            app.gps[0]();
+            await recentered;
+            await app.finishMovement();
+            app.changeView();
+        } else {
+            app.changeView();
+            await app.finishMovement();
+            assert.equal(app.permissions.length, 0);
+            recentered = app.recenter();
+        }
+
+        assert.equal(app.permissions.length, 1);
+        app.permissions[0]('granted');
+        await new Promise(setImmediate);
+        app.assertListeners(0);
+        if (!recenterFirst) {
+            app.gps[0]();
+            await recentered;
+        }
+        await app.finishMovement();
+        app.assertListeners(1);
+        app.emitReading(84);
+        assert.deepEqual(app.readings, [84]);
+    });
+}
+
+for (const interruption of ['la 2D', 'un geste manuel']) {
+    test(`un accord tardif après ${interruption} attend une reprise du suivi en 3D`, async (t) => {
+        const app = await createBackgroundCompassHarness(t);
+        app.setUserFollowing(true);
+        app.changeView();
+        await app.finishMovement();
+        assert.equal(app.permissions.length, 1);
+
+        if (interruption === 'la 2D') {
+            app.changeView();
+            await app.finishMovement();
+        } else {
+            app.map.emit('touchstart');
+        }
+        app.permissions[0]('granted');
+        await new Promise(setImmediate);
+        app.assertListeners(0);
+
+        if (interruption === 'la 2D') {
+            app.changeView();
+        } else {
+            const recentered = app.recenter();
+            app.gps[0]();
+            await recentered;
+        }
+        await app.finishMovement();
+        app.assertListeners(1);
+        assert.equal(app.permissions.length, 1);
+
+        app.changeView();
+        app.assertListeners(0);
+        await app.finishMovement();
+    });
+}
+
+test('un retour programmatique en 3D ne rend pas une ancienne demande valide', async (t) => {
+    const app = await createBackgroundCompassHarness(t);
+    app.setUserFollowing(true);
+    app.changeView();
+    await app.finishMovement();
+    app.changeView();
+    await app.finishMovement();
+    const returnTo3D = app.camera.setView(true);
+    await app.finishMovement();
+    assert.equal(await returnTo3D, true);
+
+    app.permissions[0]('granted');
+    await new Promise(setImmediate);
+    assert.equal(app.canReactivateCompass(), true);
+    app.assertListeners(0);
+});
+
+test('la 3D pendant le GPS et un nouveau recentrage partagent une seule permission', async (t) => {
+    const app = await createBackgroundCompassHarness(t);
+    const first = app.recenter();
+    app.changeView();
+    await app.finishMovement();
+    assert.equal(app.permissions.length, 1);
+    app.assertListeners(0);
+
+    app.gps[0]();
+    await first;
+    await app.finishMovement();
+    const second = app.recenter();
+    app.gps[1]();
+    await second;
+    assert.equal(app.permissions.length, 1);
+    app.permissions[0]('granted');
+    await new Promise(setImmediate);
+    await app.finishMovement();
+    app.assertListeners(1);
+    app.emitReading(84);
+    assert.deepEqual(app.readings, [84]);
+});
+
+test('un recentrage qui remplace la bascule 3D conserve la demande de permission', async (t) => {
+    const app = await createBackgroundCompassHarness(t);
+    app.changeView();
+    const recentered = app.recenter();
+    assert.equal(app.permissions.length, 1);
+    app.gps[0]();
+    await recentered;
+    await app.finishMovement();
+    app.assertListeners(0);
+
+    app.permissions[0]('granted');
+    await new Promise(setImmediate);
+    app.assertListeners(1);
+});
+
+for (const sensor of ['refusé', 'indisponible', 'sans demande explicite']) {
+    test(`le recentrage 3D se termine avec un capteur ${sensor}`, async (t) => {
+        const app = await createBackgroundCompassHarness(t);
+        if (sensor === 'indisponible') delete window.DeviceOrientationEvent;
+        if (sensor === 'sans demande explicite') delete window.DeviceOrientationEvent.requestPermission;
+        app.changeView();
+        await app.finishMovement();
+        const recentered = app.recenter();
+        assert.equal(app.permissions.length, sensor === 'refusé' ? 1 : 0);
+        app.permissions[0]?.('denied');
+        app.gps[0]();
+        await recentered;
+        assert.equal(app.map.movement.options.zoom, 17.5);
+        await app.finishMovement();
+        app.assertListeners(sensor === 'sans demande explicite' ? 1 : 0);
+        assert.equal(app.permissions.length, sensor === 'refusé' ? 1 : 0);
+    });
+}
+
+test('après la navigation piétonne, le suivi 3D réutilise la permission et le vélo la suspend', async (t) => {
+    const app = await createBackgroundCompassHarness(t);
+    app.changeView();
+    await app.finishMovement();
+    app.setNavigationActive(true, null, 'pedestrian', app.map);
+    app.setUserFollowing(true);
+    const starting = app.gesture(() => app.activateCompass(app.map));
+    assert.equal(app.permissions.length, 1);
+    app.permissions[0]('granted');
+    await starting;
+    app.assertListeners(1);
+
+    app.stopCompass();
+    app.setUserFollowing(app.clearNavigationMap(app.map));
+    await app.reactivateCompassIfEligible(app.map);
+    app.assertListeners(1);
+    app.emitReading(84);
+    assert.deepEqual(app.readings, [84]);
+    app.map.stop();
+
+    app.stopCompass();
+    app.setNavigationActive(true, null, 'bicycle', app.map);
+    const recentered = app.recenter();
+    app.gps[0]();
+    await recentered;
+    await app.finishMovement();
+    app.assertListeners(0);
+    assert.equal(app.permissions.length, 1);
+});
 
 const plannerFunctions = [
     fromSource(panelSource, 'function cancelPlannerCalculation(', 'function handleRoutePlannerStateChange('),

@@ -120,10 +120,8 @@ class MapDouble extends EventEmitter {
 function setup({
     startIn3D = false,
     initialPosition = fix(),
-    requestCompass = async () => {},
 } = {}) {
     const map = new MapDouble();
-    const compassRequests = [];
     const views = [];
     const station = { id: 1 };
     const session = { active: true, id: 1, station, initialPosition };
@@ -131,10 +129,6 @@ function setup({
     const camera = createCameraController(map, {
         onViewModeChange: (is3D) => views.push(is3D),
         onNavigationPositionFrame: (position) => markerPositions.push(position),
-        onCompassActivationRequested: () => {
-            compassRequests.push(true);
-            return requestCompass();
-        },
         shouldUseGpsHeading: () => !session.active,
     });
     camera.initManualCameraControl();
@@ -162,13 +156,13 @@ function setup({
     };
     const restore = runInNewContext(`(${restoreCameraSource})`, dependencies);
     return {
-        map, camera, compassRequests, views, session, markerPositions,
+        map, camera, views, session, markerPositions,
         restore: (options) => restore(map, station, session.id, options),
     };
 }
 
 test('la bascule manuelle garde les vues, le pitch et le bearing attendus', async () => {
-    const { map, camera, compassRequests, views, session } = setup();
+    const { map, camera, views, session } = setup();
     session.active = false;
 
     const to3D = camera.setView();
@@ -181,13 +175,12 @@ test('la bascule manuelle garde les vues, le pitch et le bearing attendus', asyn
     map.endMovement();
     assert.equal(await to2D, true);
     assert.deepEqual(views, [true, false]);
-    assert.equal(compassRequests.length, 1);
     assert.equal(map.listenerCount('moveend'), 0);
 });
 
 for (const mode of ['pedestrian', 'bicycle']) {
     test(`démarrage ${mode} en 2D et recentrage attendent leurs propres événements`, async () => {
-        const { map, camera, compassRequests, restore } = setup();
+        const { map, camera, restore } = setup();
         camera.beginNavigationPositionTracking(null, mode);
         const preparation = restore();
         let prepared = false;
@@ -207,7 +200,6 @@ for (const mode of ['pedestrian', 'bicycle']) {
         assert.equal(prepared, false);
         map.endMovement();
         assert.equal(await preparation, true);
-        assert.equal(compassRequests.length, 0);
         assert.equal(map.listenerCount('moveend'), 0);
     });
 }
@@ -250,20 +242,17 @@ test('un arrêt ou une nouvelle station pendant la bascule invalident le recentr
         (session) => { session.active = false; session.id++; },
         (session) => { session.station = { id: 2 }; },
     ]) {
-        const { map, compassRequests, session, restore } = setup();
+        const { map, session, restore } = setup();
         const preparation = restore();
         invalidate(session);
         map.endMovement();
         assert.equal(await preparation, false);
         assert.equal(map.moves.length, 1);
-        assert.equal(compassRequests.length, 0);
     }
 });
 
-test('deux demandes de 2D partagent la transition après une bascule 3D, sans attendre la boussole', async () => {
-    const { map, camera, compassRequests, session } = setup({
-        requestCompass: () => new Promise(() => {}),
-    });
+test('deux demandes de 2D partagent la transition après une bascule 3D', async () => {
+    const { map, camera, session } = setup();
     session.active = false;
     const to3D = camera.setView();
     const first = camera.ensure2DView();
@@ -272,7 +261,6 @@ test('deux demandes de 2D partagent la transition après une bascule 3D, sans at
     map.endMovement();
     assert.equal(await to3D, true);
     await new Promise(setImmediate);
-    assert.equal(compassRequests.length, 1);
     assert.equal(map.moves.length, 2);
     map.endMovement();
     await Promise.all([first, second]);
@@ -532,6 +520,7 @@ test('le bouton de recentrage reprend volontairement le suivi après un geste', 
             }),
         },
         requestUserPosition: async () => position,
+        getCameraController: () => camera, prepareBackgroundCompass: () => undefined,
         showUserMarker() {}, startBackgroundUserTracking() {},
         recenterOnUser: (_, fix) => camera.recenter(fix),
     });
