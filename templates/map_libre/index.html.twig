@@ -4,6 +4,12 @@
 
 {% block meta_description %}Trouvez un Vélib électrique ou mécanique près de vous, consultez les places disponibles et calculez votre itinéraire à pied ou à vélo à Paris et en banlieue.{% endblock %}
 
+{% block canonical %}
+    {% if app.environment == 'prod' %}
+        <link rel="canonical" href="https://velib-tracker.fr/">
+    {% endif %}
+{% endblock %}
+
 {% block body_class %}maplibre-page{% endblock %}
 
 {% block stylesheets %}
