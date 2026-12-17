@@ -47,21 +47,20 @@
 
             <ul class="navbar-nav ms-auto gap-2">
 
+                {% set isHome = app.request.attributes.get('_route') == 'app_home' %}
+                {% set isStations = app.request.attributes.get('_route') == 'app_stations' %}
+
                 <li class="nav-item">
-                    <a class="nav-link {% if app.request.attributes.get('_route') == 'app_home' %}active{% endif %}" href="{{ path('app_home') }}">
-                        Accueil
+                    <a class="nav-link{{ isHome ? ' active' : '' }}"
+                       href="{{ path('app_home') }}"{% if isHome %} aria-current="page"{% endif %}>
+                        Carte
                     </a>
                 </li>
 
                 <li class="nav-item">
-                    <a class="nav-link {% if app.request.attributes.get('_route') == 'app_stations' %}active{% endif %}" href="{{ path('app_stations') }}">
+                    <a class="nav-link{{ isStations ? ' active' : '' }}"
+                       href="{{ path('app_stations') }}"{% if isStations %} aria-current="page"{% endif %}>
                         Stations
-                    </a>
-                </li>
-                
-                <li class="nav-item">
-                    <a class="nav-link {% if app.request.attributes.get('_route') == 'app_maplibre' %}active{% endif %}" href="{{ path('app_maplibre') }}">
-                        Carte
                     </a>
                 </li>
             </ul>
