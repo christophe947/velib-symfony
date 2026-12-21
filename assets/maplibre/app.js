@@ -10,6 +10,7 @@ import {
     isStationEligibleForPickup,
 } from './shared/availability.js';
 import { setSelectedStation } from './shared/state.js';
+import { openStationFromUrl } from './shared/stationDeepLink.js';
 import { startStationRefresh } from './shared/stationRefresh.js';
 
 
@@ -41,7 +42,8 @@ const bicycleDiagnostics = initBicycleDiagnostics(
     window.location.search,
     document,
 );
-const { map, styleReady, updateStationData } = createMap({ bicycleDiagnostics });
+const { map, styleReady, stationLayerReady, updateStationData } =
+    createMap({ bicycleDiagnostics });
 
 function updateStationDataStatus(snapshot) {
     const status = document.getElementById('station-data-status');
@@ -132,4 +134,8 @@ document.addEventListener('station:selected', (event) => {
         zoom: 16,
     });
 });
+
+if (stationPanel) {
+    void openStationFromUrl(window.location.search, stationLayerReady, getStationSnapshot);
+}
 

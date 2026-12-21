@@ -40,6 +40,7 @@ const STYLE_URL =
     'https://openmaptiles.data.gouv.fr/styles/osm-bright/style.json';
 
 export {
+    isNavigationActive,
     clearRoutePreview,
     clearDestinationMarker,
     drawWalkingRoute,
@@ -374,13 +375,18 @@ export function createMap({ bicycleDiagnostics: diagnostics } = {}) {
         pendingStationsGeoJSON = geoJSON;
     };
 
-    void styleReady.then(async () => {
+    const stationLayerReady = styleReady.then(() => {
         map.addSource('stations', {
             type: 'geojson',
             data: pendingStationsGeoJSON ?? initialStationsGeoJSON,
         });
         pendingStationsGeoJSON = null;
         addStationLayer(map, 'bikes');
+        return true;
+    }, () => false); // L’échec du style est déjà signalé par l’appelant.
+
+    void stationLayerReady.then(async (ready) => {
+        if (!ready) return;
 
         const { communes, arrondissementsWithStationCount } =
             await loadGeographicData(stations);
@@ -388,13 +394,11 @@ export function createMap({ bicycleDiagnostics: diagnostics } = {}) {
         addCommuneLayer(map, communes, 'station-selected-halo');
         addZoneLayer(map, arrondissementsWithStationCount, 'station-selected-halo');
         map.moveLayer('station-overview-points', 'commune-count-shadow');
-    }, () => {
-        // L’échec du style est déjà signalé par l’appelant.
     }).catch((error) => {
         console.error('Impossible d’initialiser les couches de la carte :', error);
     });
 
-    return { map, styleReady, updateStationData };
+    return { map, styleReady, stationLayerReady, updateStationData };
 }
 
 /**

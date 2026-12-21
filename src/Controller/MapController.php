@@ -11,11 +11,25 @@ use App\Service\VelibApiService;
 final class MapController extends AbstractController
 {
     #[Route('/carte', name: 'app_map')]
-    public function index(): Response
+    #[Route('/maplibre', name: 'app_maplibre')]
+    public function index(Request $request): Response
     {
+        // Comme URLSearchParams.getAll('station'), conserver les doublons avant normalisation PHP.
+        $stations = [];
+        foreach (explode('&', $request->server->get('QUERY_STRING', '')) as $parameter) {
+            $parts = explode('=', $parameter, 2);
+            if ('station' === urldecode($parts[0])) {
+                $stations[] = urldecode($parts[1] ?? '');
+            }
+        }
+
+        $parameters = 1 === count($stations) && ctype_digit($stations[0])
+            ? ['station' => $stations[0]]
+            : [];
+
         return $this->redirectToRoute(
             'app_home',
-            [],
+            $parameters,
             Response::HTTP_MOVED_PERMANENTLY,
         );
     }
