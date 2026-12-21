@@ -1,6 +1,7 @@
 import * as maplibregl from '/maplibre-assets/maplibre-gl.mjs';
 
 import { stationsToGeoJSON } from './map/stations.js';
+import { subscribeToSelectedStation } from './shared/state.js';
 import { addStationLayer } from './map/layers/stationLayer.js';
 import { loadGeographicData } from './geography/zones.js';
 import { addZoneLayer } from './map/layers/zoneLayer.js';
@@ -216,25 +217,27 @@ class RecenterControl {
         this.button.setAttribute('aria-label', 'Recentrer sur ma position');
 
         this.button.addEventListener('click', async () => {
+            const map = this.map;
+            const camera = getCameraController();
+            if (this.button.disabled || !map || !camera) return;
             this.button.disabled = true;
 
+            const interactionId = camera.invalidateInteraction();
+            const isCurrent = () =>
+                this.map === map && getCameraController() === camera &&
+                camera.getInteractionId() === interactionId;
+
             try {
-                const activateCompassAfterMove = prepareBackgroundCompass(
-                    this.map, getCameraController()?.isIn3D(),
-                );
-                // Récupère la position avec la fonction déjà utilisée
-                // par le système de navigation.
+                const activateCompassAfterMove = prepareBackgroundCompass(map, camera.isIn3D());
                 const userPosition = await requestUserPosition();
+                if (!isCurrent()) return;
 
-                // Affiche le marqueur de position.
-                showUserMarker(this.map, userPosition);
-
-                const movement = recenterOnUser(this.map, userPosition);
+                if (!isNavigationActive) showUserMarker(map, userPosition);
+                const movement = recenterOnUser(map, userPosition);
                 activateCompassAfterMove?.(movement);
-
-                startBackgroundUserTracking(this.map);
-
+                startBackgroundUserTracking(map);
             } catch (error) {
+                if (!isCurrent()) return;
                 console.error(
                     'Impossible de récupérer la position GPS :',
                     error,
@@ -351,6 +354,10 @@ export function createMap({ bicycleDiagnostics: diagnostics } = {}) {
     map.addControl(recenterControl, 'top-right');
 
     cameraController.initManualCameraControl();
+    const unsubscribeSelection = subscribeToSelectedStation((station) => {
+        if (station) cameraController.setFollowing(false);
+    });
+    map.once('remove', unsubscribeSelection);
 
     const stations = window.stations ?? [];
 
@@ -414,6 +421,10 @@ export function isUserFollowing() {
 
 export function getCameraInteractionId() {
     return getCameraController()?.getInteractionId();
+}
+
+export function invalidateCameraInteraction() {
+    return getCameraController()?.invalidateInteraction();
 }
 
 export function setNavigationActive(
@@ -538,6 +549,7 @@ function prepareBackgroundCompass(map, mayRequestPermission) {
     if (!map || isNavigationActive || !camera) return;
 
     const requestId = getCompassRequestId();
+    const interactionId = camera.getInteractionId();
     const permission = mayRequestPermission
         ? requestCompassPermission().then(() => true, (error) => {
             console.error('Impossible d’autoriser la boussole :', error);
@@ -550,6 +562,7 @@ function prepareBackgroundCompass(map, mayRequestPermission) {
             const [reachedTarget, granted] = await Promise.all([movement, permission]);
             if (
                 reachedTarget && granted && getCameraController() === camera &&
+                camera.getInteractionId() === interactionId &&
                 getCompassRequestId() === requestId
             ) {
                 await reactivateCompassIfEligible(map);

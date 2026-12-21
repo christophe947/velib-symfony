@@ -240,6 +240,7 @@ async function createBackgroundCompassHarness(t) {
             },
             requestUserPosition: () => new Promise((resolve) => gps.push(() => resolve(position))),
             userTracking: { start: noop, stop: noop }, updateUserMarker: noop,
+            subscribeToSelectedStation: () => noop,
             showUserMarkerDirection: noop, showUserMarkerCompass: (_, heading) => readings.push(heading),
             hideUserMarkerCompass: noop, setUserMarkerNavigationMode: noop, clearRouteLayer: noop,
             stationsToGeoJSON: noop, addStationLayer: noop, addCommuneLayer: noop, addZoneLayer: noop,
@@ -392,6 +393,29 @@ test('un recentrage qui remplace la bascule 3D conserve la demande de permission
     app.assertListeners(1);
 });
 
+test('un geste pendant le GPS de recentrage invalide aussi l’activation tardive de la boussole', async (t) => {
+    const app = await createBackgroundCompassHarness(t);
+    app.changeView();
+    await app.finishMovement();
+    const recentering = app.recenter();
+    assert.equal(app.permissions.length, 1);
+    app.map.emit('touchstart');
+    app.permissions[0]('granted');
+    app.gps[0]();
+    await recentering;
+    if (app.map.movement) await app.finishMovement();
+    assert.equal(app.camera.isFollowing(), false);
+    app.assertListeners(0);
+    assert.equal(app.canReactivateCompass(), true);
+
+    const retry = app.recenter();
+    app.gps[1]();
+    await retry;
+    await app.finishMovement();
+    app.assertListeners(1);
+    assert.equal(app.permissions.length, 1);
+});
+
 for (const sensor of ['refusé', 'indisponible', 'sans demande explicite']) {
     test(`le recentrage 3D se termine avec un capteur ${sensor}`, async (t) => {
         const app = await createBackgroundCompassHarness(t);
@@ -449,10 +473,10 @@ const plannerFunctions = [
     fromSource(mapSource, 'export async function activateCompass(').replaceAll('export async', 'async'),
 ].join('\n');
 
-async function createPlannerHarness(t, { canUseCompass = false } = {}) {
+async function createPlannerHarness(t, { canUseCompass = false, startMultimodal } = {}) {
     const compass = await createHarness(t);
     const route = {
-        type: 'pedestrian',
+        type: startMultimodal ? 'multimodal' : 'pedestrian',
         segments: [{
             mode: 'pedestrian', geometry: [[2, 48], [2.01, 48.01]],
             destination: { longitude: 2.01, latitude: 48.01 }, distance: 1, duration: 600,
@@ -510,6 +534,10 @@ async function createPlannerHarness(t, { canUseCompass = false } = {}) {
         setPlannerPreviewMessage: noop, drawRoutePreview: noop,
         getCameraController: () => ({ canUseCompass: () => canUseCompass }),
         getCameraInteractionId: () => cameraInteractionId,
+        invalidateCameraInteraction: () => ++cameraInteractionId,
+        multimodalJourneyPlan: null,
+        ensureMultimodalNavigationSubscription: noop,
+        multimodalNavigationController: { start: startMultimodal },
         isUserFollowing: () => isFollowing,
         updateCameraFromCompass: (_, reading) => { readings.push(reading.compassHeading); return true; },
         showUserMarkerCompass: noop, hideUserMarkerCompass: noop,
@@ -522,6 +550,7 @@ async function createPlannerHarness(t, { canUseCompass = false } = {}) {
         get watchCount() { return watchCount; },
         get clearedWatchCount() { return clearedWatchCount; },
         get isFollowing() { return isFollowing; },
+        get cameraInteractionId() { return cameraInteractionId; },
         moveCamera() { cameraInteractionId++; isFollowing = false; },
         resumeCamera() { isFollowing = true; },
         start: () => panel.startPlannerNavigation(map, Promise.resolve()),
@@ -530,6 +559,21 @@ async function createPlannerHarness(t, { canUseCompass = false } = {}) {
         setCameraPreparation: (callback) => { onPrepareCamera = callback; },
     };
 }
+
+test('la demande de démarrage multimodal invalide le recentrage avant la confirmation de prise', async (t) => {
+    let followOnStart;
+    const app = await createPlannerHarness(t, { startMultimodal: (_, options) => {
+        followOnStart = options.shouldFollowOnStart;
+        return true;
+    } });
+    const recenterInteraction = app.cameraInteractionId;
+    await app.start();
+    assert.equal(app.watchCount, 0);
+    assert.notEqual(app.cameraInteractionId, recenterInteraction);
+    assert.equal(followOnStart(), true);
+    app.moveCamera();
+    assert.equal(followOnStart(), false);
+});
 
 for (const reopen of [false, true]) {
     test(`un accord tardif ne réactive pas la boussole après arrêt et ${reopen ? 'fermeture puis réouverture' : 'fermeture'} du planificateur`, async (t) => {

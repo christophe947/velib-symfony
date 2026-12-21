@@ -18,6 +18,7 @@ import {
     setUserFollowing,
     isUserFollowing,
     getCameraInteractionId,
+    invalidateCameraInteraction,
     setNavigationActive,
     setNavigationTravelMode,
     showUserMarker,
@@ -516,9 +517,13 @@ async function restoreNavigationCamera(
     map,
     station,
     sessionId,
-    { isStartup = false } = {},
+    { isStartup = false, interactionId = getCameraInteractionId() } = {},
 ) {
-    if ((isStartup && !isUserFollowing()) || !(await requestNavigation3DView())) {
+    if (
+        interactionId !== getCameraInteractionId() ||
+        (isStartup && !isUserFollowing()) ||
+        !(await requestNavigation3DView())
+    ) {
         return false;
     }
 
@@ -530,6 +535,7 @@ async function restoreNavigationCamera(
     if (
         !isNavigationStarted() ||
         navigationSessionId !== sessionId ||
+        interactionId !== getCameraInteractionId() ||
         !hasCurrentTarget ||
         (isStartup && !isUserFollowing())
     ) {
@@ -987,11 +993,12 @@ function resumeNavigation(map, styleReady) {
         return;
     }
 
+    const interactionId = invalidateCameraInteraction();
     if (!activeNavigationStation && isValidPlannerPreview()) {
         const sessionId = navigationSessionId;
         showRoutePlanner(true, map);
         if (isNavigationStarted()) {
-            restoreNavigationCamera(map, null, sessionId).catch((error) => {
+            restoreNavigationCamera(map, null, sessionId, { interactionId }).catch((error) => {
                 console.error(
                     'Impossible de reprendre le suivi de navigation :',
                     error,
@@ -1010,7 +1017,7 @@ function resumeNavigation(map, styleReady) {
     updateStationPanel(destination, map, styleReady, false);
     scheduleNavigationPaneCollapse(destination, sessionId);
 
-    restoreNavigationCamera(map, destination, sessionId).catch((error) => {
+    restoreNavigationCamera(map, destination, sessionId, { interactionId }).catch((error) => {
         console.error('Impossible de reprendre le suivi de navigation :', error);
     });
 }
@@ -1960,7 +1967,7 @@ async function startPlannerNavigation(map, styleReady) {
 
         if (isMultimodal) {
             // Une confirmation de prise peut précéder l’activation du suivi.
-            const cameraInteractionId = getCameraInteractionId();
+            const cameraInteractionId = invalidateCameraInteraction();
             multimodalJourneyPlan = route;
             ensureMultimodalNavigationSubscription(map);
             const started = await multimodalNavigationController.start(route, {
@@ -2244,6 +2251,7 @@ async function startDestinationChange(map, station, styleReady) {
 
     const request = {
         sessionId: navigationSessionId,
+        interactionId: invalidateCameraInteraction(),
         engineRequestId: null,
         abortController: new AbortController(),
         station,
@@ -2371,7 +2379,9 @@ async function startDestinationChange(map, station, styleReady) {
         updateStationPanel(station, map, styleReady, false);
         scheduleNavigationPaneCollapse(station, request.sessionId);
 
-        await restoreNavigationCamera(map, station, request.sessionId);
+        await restoreNavigationCamera(map, station, request.sessionId, {
+            interactionId: request.interactionId,
+        });
     } catch (error) {
         if (!isCurrentDestinationChange(request)) {
             return;

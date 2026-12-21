@@ -229,13 +229,15 @@ export class NavigationSession {
                 isCurrent();
 
             const initialPosition = this.#lastKnownPosition;
+            // L’activation de la navigation invalide les commandes caméra précédentes.
+            const followOnStart = shouldFollowOnStart();
             this.#mapEffects.setNavigationActive(
                 this.isFreshPosition(initialPosition)
                     ? initialPosition
                     : null,
                 navigationMode,
             );
-            this.#mapEffects.setUserFollowing(shouldFollowOnStart());
+            this.#mapEffects.setUserFollowing(followOnStart);
             this.#wakeLock.start();
             this.#compassExpected = navigationMode !== 'bicycle';
 

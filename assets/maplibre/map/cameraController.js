@@ -206,15 +206,21 @@ export function createCameraController(
     }
 
     function setFollowing(enabled) {
+        const wasFollowing = isFollowingUser;
         isFollowingUser = enabled;
         bicycleDiagnostics?.setCameraState(is3D, isFollowingUser);
 
         if (!enabled) {
+            invalidateInteraction();
             isInitialRecenterPending = false;
             pendingUserPosition = null;
             followBackgroundTarget = false;
             if (shouldUseGpsHeading()) lastStableHeading = null;
             onCompassControlSuspended(true);
+            // Annule le recentrage sans réinitialiser les gestionnaires du geste.
+            if (isCompassCameraPaused && !isChangingView) map.stop(true);
+        } else if (!wasFollowing && shouldUseGpsHeading()) {
+            pendingUserPosition = visualTargetPosition ?? visualPosition;
         }
 
         requestVisualFrame();
@@ -230,6 +236,10 @@ export function createCameraController(
 
     function getInteractionId() {
         return cameraInteractionId;
+    }
+
+    function invalidateInteraction() {
+        return ++cameraInteractionId;
     }
 
     function canUseCompass() {
@@ -302,6 +312,15 @@ export function createCameraController(
         );
     }
 
+    function isFreshNavigationPosition(position) {
+        if (!hasValidCoordinates(position)) return false;
+
+        const { timestamp } = position;
+        const age = Date.now() - timestamp;
+        return Number.isFinite(timestamp) && timestamp > 0 &&
+            age >= 0 && age <= MAX_NAVIGATION_POSITION_AGE_MS;
+    }
+
     function resetVisualPosition(position = null) {
         visualPosition = position ? { ...position } : null;
         visualStartPosition = null;
@@ -340,11 +359,12 @@ export function createCameraController(
     function syncBackgroundPosition(position) {
         if (!canSyncBackgroundPosition(position)) return false;
 
-        pendingUserPosition = null;
+        pendingUserPosition = isFollowingUser ? position : null;
         followBackgroundTarget = false;
         cancelVisualFrames();
         resetVisualPosition(position);
         lastVisualGpsTimestamp = position.timestamp;
+        requestVisualFrame();
         return true;
     }
 
@@ -379,17 +399,9 @@ export function createCameraController(
         }
 
         const timestamp = gpsPosition.timestamp;
-        const age = Date.now() - timestamp;
-        const hasValidGpsPosition =
-            Number.isFinite(timestamp) &&
-            timestamp > 0 &&
-            age >= 0 &&
-            age <= MAX_NAVIGATION_POSITION_AGE_MS &&
-            hasValidCoordinates(gpsPosition) &&
-            hasValidCoordinates(displayedPosition);
-
         if (
-            !hasValidGpsPosition ||
+            !isFreshNavigationPosition(gpsPosition) ||
+            !hasValidCoordinates(displayedPosition) ||
             (lastVisualGpsTimestamp !== null &&
                 timestamp <= lastVisualGpsTimestamp)
         ) {
@@ -540,6 +552,8 @@ export function createCameraController(
         initialPosition = null,
         mode = 'pedestrian',
     ) {
+        invalidateInteraction();
+        if (isCompassCameraPaused && !isChangingView) map.stop();
         isInitialRecenterPending = false;
         cancelVisualFrames();
         pendingUserPosition = null;
@@ -551,15 +565,7 @@ export function createCameraController(
 
         lastGpsPosition = null;
 
-        const age = Date.now() - initialPosition?.timestamp;
-
-        if (
-            Number.isFinite(initialPosition?.timestamp) &&
-            initialPosition.timestamp > 0 &&
-            age >= 0 &&
-            age <= MAX_NAVIGATION_POSITION_AGE_MS &&
-            hasValidCoordinates(initialPosition)
-        ) {
+        if (isFreshNavigationPosition(initialPosition)) {
             visualPosition = { ...initialPosition };
             lastGpsPosition = initialPosition;
             lastVisualGpsTimestamp = initialPosition.timestamp;
@@ -646,39 +652,42 @@ export function createCameraController(
 
     function recenter(
         position,
-        displayedPosition = position,
+        displayedPosition,
         { preserveInterpolation = false } = {},
     ) {
-        const useBackgroundTarget = shouldUseGpsHeading() && !canSyncBackgroundPosition(position);
+        const background = shouldUseGpsHeading();
+        const useBackgroundTarget = background && !canSyncBackgroundPosition(position);
+        const useCurrentNavigationPosition = !background && (
+            !isFreshNavigationPosition(position) ||
+            (lastVisualGpsTimestamp !== null && (
+                position.timestamp < lastVisualGpsTimestamp ||
+                // À timestamp égal, seul le moteur fournit une projection à afficher.
+                (position.timestamp === lastVisualGpsTimestamp && displayedPosition === undefined)
+            ))
+        );
+
+        let target = displayedPosition ?? position;
         if (useBackgroundTarget) {
             // Le watch a pu dépasser la réponse GPS ponctuelle pendant le recentrage.
             position = visualTargetPosition ?? visualPosition;
-            displayedPosition = position;
+            target = position;
+        } else if (useCurrentNavigationPosition) {
+            if (!isFreshNavigationPosition(lastGpsPosition)) return;
+            // Recentrer sur le marqueur affiché, puis laisser l’interpolation se poursuivre.
+            target = visualPosition ?? lastGpsPosition;
+        } else if (preserveInterpolation) {
+            // Le marqueur peut déjà interpoler un fix reçu pendant la bascule 3D.
+            target = visualPosition ?? target;
         }
-        if (!position) {
-            return;
-        }
+        if (!target) return;
 
+        const keepInterpolation = preserveInterpolation || useCurrentNavigationPosition;
         isInitialRecenterPending = false;
-        if (!preserveInterpolation) {
+        if (!keepInterpolation) {
             bicycleDiagnostics?.resetInterpolation();
             lastGpsPosition = position;
-        }
-        if (preserveInterpolation) {
-            // Le marqueur peut déjà interpoler un fix reçu pendant la bascule 3D.
-            displayedPosition = visualPosition ?? displayedPosition;
-        } else if (!shouldUseGpsHeading()) {
-            const age = Date.now() - position.timestamp;
-            const isFreshNavigationPosition =
-                Number.isFinite(position.timestamp) &&
-                position.timestamp > 0 &&
-                age >= 0 &&
-                age <= MAX_NAVIGATION_POSITION_AGE_MS &&
-                (lastVisualGpsTimestamp === null ||
-                    position.timestamp >= lastVisualGpsTimestamp);
-
-            if (isFreshNavigationPosition) {
-                resetVisualPosition(displayedPosition);
+            if (!background) {
+                resetVisualPosition(target);
                 lastVisualGpsTimestamp = position.timestamp;
                 onVisualPositionFrame(visualPosition);
             }
@@ -689,16 +698,16 @@ export function createCameraController(
         isCameraInteractionActive = false;
 
         setFollowing(true);
-        if (!useBackgroundTarget) cancelVisualFrames();
+        if (!useBackgroundTarget && !keepInterpolation) cancelVisualFrames();
 
         const transition = animateCamera({
-            center: [displayedPosition.longitude, displayedPosition.latitude],
+            center: [target.longitude, target.latitude],
             zoom: is3D ? 17.5 : 17,
             pitch: is3D ? 55 : 0,
             duration: 500,
             essential: true,
         });
-        if (preserveInterpolation) {
+        if (keepInterpolation) {
             requestVisualFrame();
         }
         return transition;
@@ -725,7 +734,6 @@ export function createCameraController(
 
     function initManualCameraControl() {
         function suspendCameraControl() {
-            cameraInteractionId++;
             clearTimeout(cameraResumeTimeout);
             cancelVisualFrames();
 
@@ -748,6 +756,7 @@ export function createCameraController(
         }
 
         function pauseNavigationCameraForMouseDown() {
+            invalidateInteraction();
             isInitialRecenterPending = false;
             isMouseCameraGestureActive = true;
             cancelVisualFrames();
@@ -839,6 +848,7 @@ export function createCameraController(
         isFollowing,
         isIn3D,
         getInteractionId,
+        invalidateInteraction,
         canUseCompass,
         getNavigationOrientationHeading,
         updateFromCompass,

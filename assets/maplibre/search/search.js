@@ -3,7 +3,12 @@ import {
     loadGeographicData,
     getStationsForZone,
 } from '../geography/zones.js';
-import { setUserFollowing, showUserMarker } from '../map.js';
+import {
+    getCameraInteractionId,
+    invalidateCameraInteraction,
+    setUserFollowing,
+    showUserMarker,
+} from '../map.js';
 import {
     subscribeToDisplayMode,
     subscribeToSelectedStation,
@@ -300,9 +305,6 @@ export async function initSearch(map) {
             return;
         }
 
-        // Désactive le suivi caméra lors de la sélection d'une station.
-        setUserFollowing(false);
-
         document.dispatchEvent(
             new CustomEvent('station:selected', {
                 detail: station,
@@ -323,6 +325,7 @@ export async function initSearch(map) {
     });
 
     input.addEventListener('input', () => {
+        invalidateCameraInteraction();
         const version = beginSearchIntent();
         const query = input.value.replace(/\s+/g, ' ').trim();
 
@@ -423,6 +426,7 @@ export async function initSearch(map) {
     });
 
     locationButton?.addEventListener('click', async () => {
+        const interactionId = invalidateCameraInteraction();
         const version = beginSearchIntent();
         locationButton.disabled = true;
         input.value = '';
@@ -442,8 +446,11 @@ export async function initSearch(map) {
             }
 
             const { latitude, longitude } = position;
-            map.flyTo({ center: [longitude, latitude], zoom: 15 });
-            showUserMarker(map, position);
+            if (interactionId === getCameraInteractionId()) {
+                setUserFollowing(false);
+                map.flyTo({ center: [longitude, latitude], zoom: 15 });
+                showUserMarker(map, position);
+            }
 
             const nearbyStations = findNearbyStations(latitude, longitude, stations, 8, 3000);
             displayedStations = renderSearchResults(results, [], [{
