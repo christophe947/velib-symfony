@@ -22,7 +22,10 @@ async function createHarness(t, { canRequestPermission = () => true } = {}) {
             return new Promise((resolve) => permissions.push(resolve));
         },
     };
+    let frame;
     const globals = {
+        requestAnimationFrame(callback) { frame = callback; return 1; },
+        cancelAnimationFrame() { frame = undefined; },
         DeviceOrientationEvent,
         screen: { orientation: { angle: 0 } },
         window: {
@@ -42,6 +45,11 @@ async function createHarness(t, { canRequestPermission = () => true } = {}) {
     return {
         ...await import(`${moduleUrl}#${++moduleId}`),
         permissions,
+        stepFrame() {
+            const callback = frame;
+            frame = undefined;
+            callback(16);
+        },
         assertListeners(count) {
             assert.deepEqual([...listeners.values()].map((handlers) => handlers.size), [count, count]);
         },
@@ -195,7 +203,9 @@ async function createBackgroundCompassHarness(t) {
         moveLayer() {}
         getCanvasContainer() { return { addEventListener: noop, ownerDocument: { addEventListener: noop } }; }
         getPitch() { return this.pitch; }
-        getBearing() { return 0; }
+        bearing = 0;
+        getBearing() { return this.bearing; }
+        jumpTo({ bearing }) { this.bearing = bearing; }
         getCenter() { return { toArray: () => [2, 48] }; }
         easeTo(options, event = {}) {
             this.stop();
@@ -287,6 +297,8 @@ for (const recenterFirst of [true, false]) {
         app.assertListeners(1);
         app.emitReading(84);
         assert.deepEqual(app.readings, [84]);
+        app.stepFrame();
+        assert.ok(app.map.getBearing() > 0);
     });
 }
 

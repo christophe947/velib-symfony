@@ -95,7 +95,7 @@ class MapDouble extends EventEmitter {
     jumpTo(options, eventData) {
         this.stop();
         this.jumps.push(options);
-        this.center = options.center;
+        if (options.center) this.center = options.center;
         this.bearing = options.bearing;
         this.emit('movestart', eventData);
     }
@@ -797,9 +797,8 @@ for (const [view, heading, meters, shouldMove] of [
     ['2D', null, 2.9, true],
 ]) {
     const headingLabel = heading === null ? 'cap non fiable' : 'cap fiable';
-    test(`suivi de fond en ${view} à ${meters} m avec un ${headingLabel}`, () => {
-        const { map, camera, session } = setup({ startIn3D: view === '3D' });
-        session.active = false;
+    test(`suivi de fond en ${view} à ${meters} m avec un ${headingLabel}`, (t) => {
+        const { map, camera, frames, markerPositions } = backgroundSetup(t, view === '3D');
         map.center = [0, 0];
         // À l’équateur, cet écart de longitude produit exactement 3 m pour le cas limite.
         const longitude = meters * 180 / (Math.PI * 6_371_000);
@@ -808,20 +807,30 @@ for (const [view, heading, meters, shouldMove] of [
             assert.equal(calculateDistanceBetweenCoordinates(map.getCenter().toArray(), target), 3);
         }
 
-        camera.followPosition({ ...fix(), longitude, latitude: 0, heading });
-
-        assert.deepEqual(map.moves.map(({ center }) => center), shouldMove ? [target] : []);
+        const time = Date.now() - 1_000;
+        camera.updateBackgroundPosition({ ...fix(time), longitude: 0, latitude: 0, heading });
+        const next = { ...fix(time + 100), longitude, latitude: 0, heading };
+        camera.updateBackgroundPosition(next);
+        frames.step(225);
+        assert.deepEqual(map.center, shouldMove ? [longitude / 2, 0] : [0, 0]);
+        camera.updateBackgroundPosition({ ...next, timestamp: time + 200 });
+        frames.step(450);
+        assert.equal(markerPositions.at(-1).longitude, longitude);
+        assert.deepEqual(map.center, shouldMove ? target : [0, 0]);
+        assert.equal(map.jumps.length, shouldMove ? 2 : 0);
+        assert.equal(frames.pending, 0);
     });
 }
 
-test('pendant une bascule, seul le nettoyage GPS retire la position de fond en attente', async () => {
+test('pendant une bascule, seul le nettoyage GPS retire la position de fond en attente', async (t) => {
+    const frames = mockAnimationFrames(t);
     const backgroundFix = { ...fix(), longitude: 2.001 };
 
     for (const clear of ['clearNavigationVisualPosition', 'clearPendingPosition']) {
         const { map, camera, session } = setup();
         session.active = false;
         const transition = camera.setView(true);
-        camera.followPosition(backgroundFix);
+        camera.updateBackgroundPosition(backgroundFix);
         assert.equal(map.moves.length, 1);
 
         camera[clear]();
@@ -829,23 +838,156 @@ test('pendant une bascule, seul le nettoyage GPS retire la position de fond en a
         assert.equal(await transition, true);
         assert.equal(camera.isFollowing(), true);
 
+        frames.step(750);
+        assert.equal(map.moves.length, 1);
         if (clear === 'clearNavigationVisualPosition') {
-            assert.equal(map.moves.length, 2);
-            assert.deepEqual(map.moves[1].center, [backgroundFix.longitude, backgroundFix.latitude]);
+            assert.deepEqual(map.jumps.map(move => move.center), [[backgroundFix.longitude, backgroundFix.latitude]]);
         } else {
-            assert.equal(map.moves.length, 1);
+            assert.equal(map.jumps.length, 0);
         }
     }
 });
 
-function backgroundSetup(t) {
+function backgroundSetup(t, startIn3D = false) {
     const frames = mockAnimationFrames(t);
-    const fixture = setup();
+    const fixture = setup({ startIn3D });
     fixture.session.active = false;
     return { ...fixture, frames };
 }
 
-test('fond : premier fix immédiat, point bleu interpolé sur 450 ms, caméra sur les seuls fixes réels', (t) => {
+for (const count of [1, 3]) {
+    test(`fond : reprise sans autre relevé après ${count} fix pendant le recentrage`, async (t) => {
+        const { camera, map, frames, markerPositions } = backgroundSetup(t);
+        const time = Date.now() - 2_000;
+        const first = fix(time);
+        camera.syncBackgroundPosition(first);
+        const movement = camera.recenter(first);
+        for (let i = 1; i <= count; i++) {
+            frames.step(100 + i * 100);
+            camera.updateBackgroundPosition({ ...fix(time + i * 100), longitude: 2 + i * 0.001 });
+        }
+        frames.step(500);
+        assert.equal(map.moves.length, 1);
+        assert.equal(map.jumps.length, 0);
+        map.endMovement();
+        assert.equal(await movement, true);
+        frames.step(517);
+        assert.deepEqual(map.center, [markerPositions.at(-1).longitude, 48]);
+        frames.step(850);
+        assert.deepEqual(map.center, [2 + count * 0.001, 48]);
+        assert.equal(camera.isFollowing(), true);
+        assert.equal(frames.pending, 0);
+    });
+}
+
+for (const startIn3D of [false, true]) {
+    test(`fond : une bascule vers la ${startIn3D ? '2D' : '3D'} reprend la translation interrompue`, async (t) => {
+        const { camera, map, frames, markerPositions } = backgroundSetup(t, startIn3D);
+        const time = Date.now() - 1_000;
+        camera.updateBackgroundPosition(fix(time));
+        camera.updateBackgroundPosition({ ...fix(time + 100), heading: 90, longitude: 2.001 });
+        frames.step(150);
+        const transition = camera.setView();
+        const before = map.jumps.length;
+        frames.step(850);
+        assert.equal(markerPositions.at(-1).longitude, 2.001);
+        assert.equal(map.jumps.length, before);
+        map.endMovement();
+        await transition;
+        frames.step(867);
+        assert.deepEqual(map.center, [2.001, 48]);
+        assert.equal(frames.pending, 0);
+    });
+}
+
+for (const speed of [1.4, 20 / 3.6]) {
+    for (const interval of [500, 1_000, 2_000]) {
+        test(`fond 3D : 60 s à ${speed.toFixed(2)} m/s, GPS ${interval} ms, boussole 100 ms`, (t) => {
+            const { camera, map, frames, markerPositions } = backgroundSetup(t, true);
+            const start = Date.now() - 61_000;
+            const at = (ms) => ({
+                ...fix(start + ms), speed, heading: 0,
+                latitude: 48 + speed * ms / 1_000 / 111_195,
+            });
+            map.bearing = 0;
+            camera.updateBackgroundPosition(at(0));
+            for (let i = 1; i <= 61 * 60; i++) {
+                const before = map.jumps.length;
+                frames.step(i * 1_000 / 60);
+                assert.ok(map.jumps.length - before <= 1);
+                assert.deepEqual(map.center, [2, markerPositions.at(-1).latitude]);
+                if (i <= 60 * 60 && i % (interval * 60 / 1_000) === 0) {
+                    camera.updateBackgroundPosition(at(i * 1_000 / 60));
+                }
+                if (i % 6 === 1) {
+                    camera.updateFromCompass({ timestamp: Date.now(), compassHeading: 0 });
+                }
+                assert.ok(frames.pending <= 1);
+            }
+            assert.deepEqual(map.center, [2, at(60_000).latitude]);
+            assert.equal(map.jumps.length, 27 * 60_000 / interval);
+            assert.equal(map.moves.length, 0);
+            assert.equal(frames.pending, 0);
+        });
+    }
+}
+
+test('fond 3D : translation et rotation partagent une commande, un geste suspend les deux', (t) => {
+    const { camera, map, frames, markerPositions } = backgroundSetup(t, true);
+    const time = Date.now() - 1_000;
+    camera.updateBackgroundPosition({ ...fix(time), heading: 90 });
+    camera.updateBackgroundPosition({ ...fix(time + 100), heading: 90, latitude: 48.0001 });
+    for (let i = 1; i <= 3; i++) {
+        const bearing = map.bearing;
+        camera.updateFromCompass({ timestamp: Date.now(), compassHeading: 180 });
+        assert.equal(frames.pending, 1);
+        frames.step(i * 100);
+        assert.equal(map.jumps.length, i);
+        assert.deepEqual(map.center, [2, markerPositions.at(-1).latitude]);
+        assert.ok(map.bearing > bearing);
+    }
+    map.emit('touchstart');
+    frames.step(450);
+    assert.equal(markerPositions.at(-1).latitude, 48.0001);
+    assert.equal(map.jumps.length, 3);
+    assert.equal(map.moves.length, 0);
+    assert.equal(frames.pending, 0);
+});
+
+test('fond : le retour en 2D reprend la position retenue par le seuil 3D sans autre fix', async (t) => {
+    const { camera, map, frames } = backgroundSetup(t, true);
+    const time = Date.now() - 1_000;
+    camera.updateBackgroundPosition({ ...fix(time), heading: null });
+    camera.updateBackgroundPosition({ ...fix(time + 100), heading: null, latitude: 48.00002 });
+    frames.step(450);
+    assert.deepEqual(map.center, [2, 48]);
+    const transition = camera.setView(false);
+    frames.step(1_150);
+    assert.equal(map.jumps.length, 0);
+    map.endMovement();
+    assert.equal(await transition, true);
+    frames.step(1_167);
+    assert.deepEqual(map.center, [2, 48.00002]);
+    assert.equal(frames.pending, 0);
+});
+
+test('fond 3D : la rotation seule ne déplace pas le centre sous le seuil de 3 m', (t) => {
+    const { camera, map, frames, markerPositions } = backgroundSetup(t, true);
+    const time = Date.now() - 1_000;
+    camera.updateBackgroundPosition({ ...fix(time), heading: null });
+    camera.updateBackgroundPosition({ ...fix(time + 100), heading: null, latitude: 48.00002 });
+    camera.updateFromCompass({ timestamp: Date.now(), compassHeading: 180 });
+    for (let i = 1; i <= 60; i++) {
+        frames.step(i * 1_000 / 60);
+        assert.deepEqual(map.center, [2, 48]);
+    }
+    assert.equal(markerPositions.at(-1).latitude, 48.00002);
+    assert.ok(Math.abs(map.bearing - 144) <= 0.5);
+    assert.equal(map.moves.length, 0);
+    assert.equal(frames.pending, 0);
+});
+
+test('fond : premier fix immédiat, point bleu et caméra synchronisés sur 450 ms', (t) => {
     const { camera, map, frames, markerPositions } = backgroundSetup(t);
     const first = Object.freeze(fix(Date.now() - 2_000));
     const next = Object.freeze({ ...first, timestamp: first.timestamp + 1_000, longitude: 4, latitude: 50 });
@@ -856,20 +998,22 @@ test('fond : premier fix immédiat, point bleu interpolé sur 450 ms, caméra su
     camera.updateBackgroundPosition(next);
     assert.equal(frames.pending, 1);
     assert.equal(markerPositions.length, 1);
-    assert.deepEqual(map.moves.map(({ center }) => center), [[2, 48], [4, 50]]);
+    assert.equal(map.moves.length, 0);
+    assert.equal(map.jumps.length, 0);
     frames.step(225);
     assert.deepEqual(markerPositions.at(-1), { ...next, longitude: 3, latitude: 49 });
+    assert.deepEqual(map.center, [3, 49]);
     frames.step(450);
     assert.deepEqual(markerPositions.at(-1), next);
     frames.step(900);
     assert.equal(markerPositions.length, 3);
     assert.equal(frames.pending, 0);
-    assert.equal(map.moves.length, 2);
-    assert.equal(map.jumps.length, 0);
+    assert.deepEqual(map.jumps.map(move => move.center), [[3, 49], [4, 50]]);
+    assert.equal(map.bearing, 90);
 });
 
 test('fond : la nouvelle cible repart du dernier point affiché et une cible identique ne relance rien', (t) => {
-    const { camera, frames, markerPositions } = backgroundSetup(t);
+    const { camera, frames, markerPositions, map } = backgroundSetup(t);
     const time = Date.now() - 2_000;
     camera.updateBackgroundPosition(fix(time));
     camera.updateBackgroundPosition({ ...fix(time + 100), longitude: 6 });
@@ -886,6 +1030,7 @@ test('fond : la nouvelle cible repart du dernier point affiché et une cible ide
     camera.updateBackgroundPosition({ ...fix(time + 400), longitude: 8 });
     assert.equal(frames.pending, 0);
     assert.equal(markerPositions.length, 4);
+    assert.deepEqual(map.jumps.map(move => move.center), [[4, 48], [6, 48], [8, 48]]);
 });
 
 test('fond : un fix au point déjà affiché annule la cible précédente sans frame supplémentaire', (t) => {
@@ -898,7 +1043,7 @@ test('fond : un fix au point déjà affiché annule la cible précédente sans f
     assert.equal(frames.pending, 0);
     frames.step(450);
     assert.deepEqual(markerPositions.map(({ longitude }) => longitude), [2, 3]);
-    assert.deepEqual(map.moves.at(-1).center, [3, 48]);
+    assert.deepEqual(map.jumps.map(move => move.center), [[3, 48]]);
 });
 
 test('fond : un fix invalide, dupliqué ou antérieur ne déplace ni le marqueur ni la caméra', (t) => {
@@ -916,11 +1061,11 @@ test('fond : un fix invalide, dupliqué ou antérieur ne déplace ni le marqueur
     }
     frames.step(450);
     assert.deepEqual(markerPositions.at(-1), next);
-    assert.equal(map.moves.length, 2);
+    assert.deepEqual(map.jumps.map(move => move.center), [[4, 48]]);
     camera.updateBackgroundPosition({ ...fix(time + 200), longitude: 6 });
     frames.step(900);
     assert.equal(markerPositions.at(-1).longitude, 6);
-    assert.equal(map.moves.length, 3);
+    assert.deepEqual(map.jumps.map(move => move.center), [[4, 48], [6, 48]]);
 });
 
 test('fond : un geste suspend la caméra sans figer le marqueur ni les fixes suivants', (t) => {
@@ -935,7 +1080,7 @@ test('fond : un geste suspend la caméra sans figer le marqueur ni les fixes sui
     frames.step(675);
     assert.equal(markerPositions.at(-1).longitude, 5);
     assert.equal(camera.isFollowing(), false);
-    assert.equal(map.moves.length, 2);
+    assert.equal(map.moves.length, 0);
     assert.equal(map.jumps.length, 0);
     assert.equal(frames.pending, 0);
 });
@@ -952,14 +1097,18 @@ test('fond : la bascule 2D/3D laisse le marqueur avancer et diffère la caméra 
     camera.updateBackgroundPosition({ ...fix(time + 300), longitude: 7 });
     frames.step(450);
     assert.equal(markerPositions.at(-1).longitude, 5);
-    assert.equal(map.moves.length, 3);
+    assert.equal(map.moves.length, 1);
     assert.equal(map.jumps.length, 0);
     map.endMovement();
     assert.equal(await transition, true);
-    assert.equal(map.moves.length, 4);
-    assert.deepEqual(map.moves.at(-1).center, [7, 48]);
+    assert.equal(map.moves.length, 1);
+    assert.equal(frames.pending, 1);
     frames.step(675);
     assert.equal(markerPositions.at(-1).longitude, 7);
+    assert.deepEqual(map.center, [7, 48]);
+    assert.ok(map.getBearing() > 90);
+    for (let i = 1; i <= 60; i++) frames.step(675 + i * 1_000 / 60);
+    assert.ok(Math.abs(map.getBearing() - 108) <= 0.5);
     assert.equal(frames.pending, 0);
 });
 
@@ -1063,9 +1212,10 @@ test('fond : une écriture ponctuelle ancienne préserve le marqueur, le RAF et 
     assert.equal(markers.at(-1), 5);
     map.endMovement();
     await transition;
-    assert.deepEqual(map.moves.at(-1).center, [7, 48]);
+    assert.equal(map.jumps.length, 0);
     frames.step(675);
     assert.equal(markers.at(-1), 7);
+    assert.deepEqual(map.center, [7, 48]);
     api.showUserMarker(map, fix(time + 200));
     assert.deepEqual(markers, [2, 3, 5, 7]);
 });
@@ -1088,7 +1238,8 @@ test('fond : un GPS ponctuel dépassé pendant le recentrage laisse le marqueur 
     assert.deepEqual(map.moves.at(-1).center, [9, 48]);
     map.endMovement();
     watches[0].position({ ...fix(time + 700), longitude: 11 });
-    assert.deepEqual(map.moves.at(-1).center, [11, 48]);
+    frames.step(1_125);
+    assert.deepEqual(map.center, [11, 48]);
 });
 
 test('fond : un timestamp absent ou invalide ne remplace pas un fix daté, une écriture à timestamp égal reste possible', async (t) => {
