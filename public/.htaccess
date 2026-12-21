@@ -1,6 +1,14 @@
 <IfModule mod_rewrite.c>
     RewriteEngine On
 
+    # Normaliser le domaine et HTTPS en un seul saut, hors validation des certificats.
+    RewriteCond %{REQUEST_METHOD} ^(GET|HEAD)$
+    RewriteCond %{HTTP_HOST} ^(www\.)?velib-tracker\.fr(:(80|443))?$ [NC]
+    RewriteCond %{THE_REQUEST} !\s/+\.well-known/(acme-challenge|pki-validation)/ [NC]
+    RewriteCond %{HTTP_HOST} ^www\. [NC,OR]
+    RewriteCond expr "%{HTTPS} != 'on' && tolower(req('X-Forwarded-Proto')) != 'https'"
+    RewriteRule ^ https://velib-tracker.fr%{REQUEST_URI} [R=301,L]
+
     RewriteCond %{REQUEST_FILENAME} !-f
     RewriteCond %{REQUEST_FILENAME} !-d
 
