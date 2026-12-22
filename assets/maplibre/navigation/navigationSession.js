@@ -175,7 +175,11 @@ export class NavigationSession {
             sessionGeneration: generation,
         });
 
-        if (!position) {
+        if (signal?.aborted) {
+            throw createAbortError();
+        }
+
+        if (generation !== this.#sessionGeneration || !position) {
             return null;
         }
 

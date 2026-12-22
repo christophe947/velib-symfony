@@ -981,6 +981,83 @@ test('aborts and times out one-shot requests without accepting their late fixes'
     assert.equal(session.getLastKnownPosition(), null);
 });
 
+for (const abortAfterResolution of [false, true]) {
+    test(`one-shot fix ${abortAfterResolution ? 'aborted' : 'still current'} after internal resolution`, async (t) => {
+        await withFixedNow(100_000, async () => {
+            const request = createDeferred();
+            const { session } = createSessionHarness({ requestPosition: () => request.promise });
+            const cachedFix = position({ timestamp: 99_700 });
+            const requestedFix = position({ timestamp: 99_900 });
+            session.rememberPosition(cachedFix);
+
+            const controller = new AbortController();
+            const addListener = t.mock.method(controller.signal, 'addEventListener');
+            const removeListener = t.mock.method(controller.signal, 'removeEventListener');
+            const startTimer = t.mock.method(globalThis, 'setTimeout');
+            const clearTimer = t.mock.method(globalThis, 'clearTimeout');
+            const pending = session.getReliablePosition({
+                signal: controller.signal,
+                afterTimestamp: cachedFix.timestamp,
+            });
+
+            request.resolve(requestedFix);
+            // The GPS handler settles its promise before getReliablePosition resumes.
+            await Promise.resolve();
+            assert.equal(session.getLastKnownPosition(), cachedFix);
+            assert.equal(removeListener.mock.callCount(), 1);
+            assert.deepEqual(removeListener.mock.calls[0].arguments, addListener.mock.calls[0].arguments.slice(0, 2));
+            assert.equal(clearTimer.mock.calls[0].arguments[0], startTimer.mock.calls[0].result);
+
+            if (abortAfterResolution) {
+                controller.abort();
+                await assert.rejects(pending, { name: 'AbortError' });
+            } else {
+                assert.equal(await pending, requestedFix);
+            }
+            const expected = abortAfterResolution ? cachedFix : requestedFix;
+            assert.equal(session.getLastKnownPosition(), expected);
+            assert.equal(session.getLastReliablePosition(), expected);
+        });
+    });
+}
+
+for (const restart of [false, true]) {
+    test(`one-shot fix resolved just before session ${restart ? 'restart' : 'stop'} is discarded`, async (t) => {
+        await withFixedNow(100_000, async () => {
+            const request = createDeferred();
+            const otherRequest = createDeferred();
+            const requests = [request, otherRequest];
+            const { session, watches } = createSessionHarness({ requestPosition: () => requests.shift().promise });
+            t.after(() => session.stop());
+
+            const pending = session.getReliablePosition();
+            // This pending request allows stop() to invalidate the inactive session.
+            const otherPending = session.getReliablePosition();
+            const oldFix = position({ timestamp: 99_900 });
+            request.resolve(oldFix);
+            await Promise.resolve();
+            assert.equal(session.getLastKnownPosition(), null);
+            assert.equal(session.stop(), true);
+
+            let currentFix = null;
+            if (restart) {
+                const starting = session.start({ route: routeFor('bicycle') });
+                // The old acquisition has a later timestamp, so chronology alone cannot protect this fix.
+                currentFix = position({ timestamp: 99_800, latitude: 48.87 });
+                watches[0].onPosition(currentFix);
+                assert.equal(await starting, true);
+            }
+
+            assert.equal(await pending, null);
+            assert.equal(await otherPending, null);
+            otherRequest.resolve(oldFix);
+            await Promise.resolve();
+            assert.equal(session.getLastKnownPosition(), currentFix);
+            assert.equal(session.getLastReliablePosition(), currentFix);
+        });
+    });
+}
+
 test('times out while waiting for a reliable watch fix and permits another request', async () => {
     await withMutableNow(100_000, async (setNow) => {
         const { session, watches } = createSessionHarness();
