@@ -128,6 +128,10 @@ export class NavigationSession {
         return this.#lastKnownPosition;
     }
 
+    getLastReliablePosition() {
+        return this.#lastReliablePosition;
+    }
+
     async getReliablePosition({
         timeoutMs = 10_000,
         signal,

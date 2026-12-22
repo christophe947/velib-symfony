@@ -3,8 +3,9 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 
-const [geolocation, planner, view, panel] = await Promise.all([
+const [geolocation, tracking, planner, view, panel] = await Promise.all([
     'location/geolocation.js',
+    'location/userTracking.js',
     'navigation/routePlanner.js',
     'navigation/ui/routePlannerView.js',
     'navigation/stationPanel.js',
@@ -19,6 +20,7 @@ function fromPanel(start, end) {
 
 const source = [
     geolocation,
+    tracking,
     view,
     planner,
     fromPanel('function isValidRoutePlace(', 'function isValidPlannerRoute('),
@@ -40,7 +42,9 @@ function click(element, closest) {
     element.dispatchEvent(event);
 }
 
-function setup({ pedestrianDuration = 600, multimodalDuration = 300, walk } = {}) {
+const initialTime = 100_000;
+
+function setup({ pedestrianDuration = 600, multimodalDuration = 300, walk, getAdditionalGpsPositions } = {}) {
     const requests = [];
     const routes = [];
     const presentations = [];
@@ -60,22 +64,26 @@ function setup({ pedestrianDuration = 600, multimodalDuration = 300, walk } = {}
     });
     const destination = { type: 'address', label: 'Gare', latitude: 48.87, longitude: 2.37 };
     const noop = () => {};
-    let now = Date.now();
+    let now = initialTime;
+    let onBackgroundFix;
     const api = runInNewContext(`${source}
         const routePlannerController = createRoutePlannerController(plannerElement, {
+            getAdditionalGpsPositions,
             onChange: (selections) => handleRoutePlannerStateChange(selections, {}),
         });
-        ({ routePlannerController, calculatePlannerRoute, getPreview: () => routePreviewData });
+        ({ routePlannerController, calculatePlannerRoute, start, getPreview: () => routePreviewData });
     `, {
         AbortController, setTimeout: queueMicrotask, clearTimeout,
         Date: { now: () => now },
         document: new EventTarget(),
+        getAdditionalGpsPositions,
         console: { warn() {}, error() {} },
         navigator: {
             geolocation: {
                 getCurrentPosition(resolve, reject, options) {
                     requests.push({ resolve, reject, options: { ...options } });
                 },
+                watchPosition(listener) { onBackgroundFix = listener; return 0; },
             },
         },
         plannerElement: element,
@@ -127,11 +135,17 @@ function setup({ pedestrianDuration = 600, multimodalDuration = 300, walk } = {}
 
     return {
         requests, suggestions, routes, presentations,
+        calculateButton: controls['.route-planner-calculate'],
         getOrigin: () => api.routePlannerController.getSelections().origin,
         getDestination: () => api.routePlannerController.getSelections().destination,
         getPreview: api.getPreview,
         advanceClock: (milliseconds) => { now += milliseconds; },
         calculate: () => api.calculatePlannerRoute({}, Promise.resolve(), multimodalPlanner),
+        destroy: () => api.routePlannerController.destroy(),
+        backgroundFix(fix) {
+            api.start();
+            onBackgroundFix(fix);
+        },
         selectGps() {
             click(element, (selector) => selector === '[data-route-current-location]');
         },
@@ -155,30 +169,32 @@ function setup({ pedestrianDuration = 600, multimodalDuration = 300, walk } = {}
 }
 
 const cachedFix = () => ({
-    coords: {latitude: 48.86, longitude: 2.35, accuracy: 80},
-    timestamp: Date.now() - 30_000,
+    coords: { latitude: 48.86, longitude: 2.35, accuracy: 50 },
+    timestamp: initialTime - 500,
 });
 const flush = () => new Promise(setImmediate);
 
-for (const [type, initialAge] of [['pedestrian', 30_000], ['multimodal', 0]]) {
+for (const [type, initialAge] of [['pedestrian', 10_000], ['multimodal', 0]]) {
     test(`l’aperçu ${type} réutilise la position sélectionnée après 11 s sans deuxième acquisition`, async () => {
         const app = setup({ pedestrianDuration: type === 'pedestrian' ? 200 : 600 });
         await app.selectDestination();
         app.selectGps();
         const [request] = app.requests;
         assert.deepEqual(request.options, {
-            enableHighAccuracy: true, timeout: 10_000, maximumAge: 60_000,
+            enableHighAccuracy: true, timeout: 10_000, maximumAge: 10_000,
         });
         const fix = cachedFix();
-        fix.timestamp = Date.now() - initialAge;
+        fix.timestamp = initialTime - initialAge;
         request.resolve(fix);
         await flush();
         const origin = app.getOrigin();
         assert.equal(origin.type, 'current-location');
+        assert.equal(origin.label, 'Ma position actuelle');
         assert.equal(origin.timestamp, fix.timestamp);
         assert.equal(origin.accuracy, fix.coords.accuracy);
 
         app.advanceClock(11_000);
+        app.backgroundFix({ ...cachedFix(), timestamp: initialTime + 11_000 });
         await app.calculate();
         assert.equal(app.requests.length, 1);
         assert.deepEqual(app.routes.map(({ mode }) => mode), ['pedestrian', 'multimodal']);
@@ -200,8 +216,59 @@ test('des coordonnées GPS invalides restent refusées', async () => {
     await flush();
 
     assert.equal(app.getOrigin(), null);
-    assert.match(app.suggestions.innerHTML, /position GPS reçue est invalide/);
+    assert.match(app.suggestions.innerHTML, /pas assez récente ou précise/);
 });
+
+test('Ma position actuelle choisit le fix brut du watch ou de la session le plus récent sans acquisition', async () => {
+    const watch = cachedFix();
+    const sessionFix = { ...watch.coords, longitude: 2.45, timestamp: watch.timestamp + 1 };
+    const app = setup({ getAdditionalGpsPositions: () => [sessionFix] });
+    app.backgroundFix(watch);
+    app.selectGps();
+    await flush();
+    assert.equal(app.requests.length, 0);
+    assert.equal(app.getOrigin().longitude, sessionFix.longitude);
+
+    const newerWatch = { ...watch, timestamp: watch.timestamp + 2 };
+    app.backgroundFix(newerWatch);
+    app.selectGps();
+    await flush();
+    assert.equal(app.requests.length, 0);
+    assert.equal(app.getOrigin().longitude, newerWatch.coords.longitude);
+    assert.equal(app.getOrigin().timestamp, newerWatch.timestamp);
+});
+
+test('une sélection GPS refuse un fix de 30 secondes et 80 m au lieu de créer un départ', async () => {
+    const app = setup();
+    await app.selectDestination();
+    app.selectGps();
+    const fix = cachedFix();
+    fix.timestamp = initialTime - 30_000;
+    fix.coords.accuracy = 80;
+    app.requests[0].resolve(fix);
+    await flush();
+
+    assert.equal(app.getOrigin(), null);
+    assert.equal(app.getDestination().type, 'address');
+    assert.equal(app.calculateButton.disabled, true);
+    assert.match(app.suggestions.innerHTML, /pas assez récente ou précise/);
+    await app.calculate();
+    assert.equal(app.routes.length, 0);
+});
+
+for (const action of ['effacé', 'détruit']) {
+    test(`un retour GPS tardif est ignoré lorsque le champ est ${action}`, async () => {
+        const app = setup();
+        app.selectGps();
+        if (action === 'effacé') app.changeOrigin('');
+        else app.destroy();
+        const before = app.suggestions.innerHTML;
+        app.requests[0].resolve(cachedFix());
+        await flush();
+        assert.equal(app.getOrigin(), null);
+        assert.equal(app.suggestions.innerHTML, before);
+    });
+}
 
 for (const [code, message] of [
     [1, /Autorisation de localisation refusée/],

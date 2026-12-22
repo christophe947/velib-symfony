@@ -1266,7 +1266,7 @@ async function setupBackgroundWatch(t, { deferRecenter = false, captureAlerts = 
     const trackingSource = await readFile(new URL('../assets/maplibre/location/userTracking.js', import.meta.url), 'utf8');
     const userTracking = runInNewContext(
         trackingSource.replace(/^import .*$/m, '').replace(/^export /gm, '') +
-        '\n({ start, stop, getRecentUserPosition, isUsableGpsPosition })',
+        '\n({ start, stop, getRecentUserPosition, isUsableGpsPosition, STANDARD_GPS_POSITION_POLICY })',
         {
             Date, isValidGpsPosition, requestUserPosition,
             startWatchingPosition(position, error) {

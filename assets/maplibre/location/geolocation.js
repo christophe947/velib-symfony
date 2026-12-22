@@ -234,6 +234,10 @@ export function getUserPositionErrorMessage(error) {
         return 'La position GPS reçue est invalide. Réessaie.';
     }
 
+    if (error?.code === 'POSITION_UNUSABLE') {
+        return 'La position GPS n’est pas assez récente ou précise. Réessaie.';
+    }
+
     if (error?.message === 'Geolocation unavailable') {
         return 'La géolocalisation n’est pas disponible sur cet appareil.';
     }

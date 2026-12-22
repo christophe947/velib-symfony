@@ -4,6 +4,11 @@ import {
     requestUserPosition,
     startWatchingPosition,
 } from '../location/geolocation.js';
+import {
+    getLastBackgroundPosition,
+    getRecentUserPosition,
+    STANDARD_GPS_POSITION_POLICY,
+} from '../location/userTracking.js';
 import { getRoute } from './routing.js';
 import {
     drawWalkingRoute,
@@ -168,15 +173,20 @@ function updateStationAvailability(stations) {
     });
 }
 
+function getSessionGpsPositions() {
+    // Un dernier fix imprécis peut coexister avec un fix fiable encore récent.
+    return [navigationSession?.getLastKnownPosition(), navigationSession?.getLastReliablePosition()];
+}
+
 function rememberUserGpsPosition(map, position) {
-    if (!navigationSession?.rememberPosition(position)) {
-        return;
-    }
-
-    const lastKnownPosition = navigationSession.getLastKnownPosition();
-
-    if (navigationSession.isFreshPosition(lastKnownPosition)) {
-        showUserMarker(map, lastKnownPosition);
+    const previousPosition = navigationSession?.getLastKnownPosition();
+    if (
+        navigationSession?.rememberPosition(position) &&
+        position !== previousPosition &&
+        navigationSession.getLastKnownPosition() === position &&
+        position.timestamp > (getLastBackgroundPosition()?.timestamp ?? 0)
+    ) {
+        showUserMarker(map, position);
     }
 }
 
@@ -713,7 +723,7 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
     const routeMessage = element.querySelector('.station-panel-message');
 
     if (
-        isNavigationStarted() ||
+        isNavigationFlowActive() ||
         activeButton.disabled ||
         element.querySelector('.station-panel-join-option[aria-busy="true"]') ||
         (activeButton.dataset.routeMode !== 'pedestrian' &&
@@ -775,12 +785,17 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
     let routeStep = 'gps';
 
     try {
-        const userPosition = await requestUserPosition();
+        const { position: userPosition } = await getRecentUserPosition(
+            STANDARD_GPS_POSITION_POLICY, getSessionGpsPositions,
+        );
 
         if (!isCurrent()) {
             return;
         }
 
+        if (!userPosition) {
+            throw Object.assign(new Error('No usable GPS position.'), { code: 'POSITION_UNUSABLE' });
+        }
         rememberUserGpsPosition(map, userPosition);
 
         routeStep = 'routing';
@@ -862,15 +877,8 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
             } else if (routeStep === 'routing') {
                 routeMessage.textContent =
                     '🧭 L’itinéraire n’a pas pu être calculé. Réessaie.';
-            } else if (
-                error instanceof Error &&
-                error.message === 'Geolocation unavailable'
-            ) {
-                routeMessage.textContent =
-                    '📍 La géolocalisation n’est pas disponible sur cet appareil.';
             } else {
-                routeMessage.textContent =
-                    '📍 Ta position n’a pas pu être récupérée. Vérifie les autorisations de localisation et réessaie.';
+                routeMessage.textContent = `📍 ${getUserPositionErrorMessage(error)}`;
             }
 
             if (paneController.isAvailable()) {
@@ -1182,6 +1190,7 @@ export function initStationPanel(
     renderEmptyPanel();
     plannerElement.innerHTML = renderRoutePlanner();
     routePlannerController = createRoutePlannerController(plannerElement, {
+        getAdditionalGpsPositions: getSessionGpsPositions,
         onChange: (selections) =>
             handleRoutePlannerStateChange(selections, map),
     });
@@ -1285,6 +1294,7 @@ export function initStationPanel(
         shouldIgnoreSearchEvents: () => isRoutePlannerOpen,
         onUserBreakChange: (currentBreak) => {
             if (currentBreak === 'bottom') {
+                finishJoinCalculation?.();
                 if (isRoutePlannerOpen && !isPlannerNavigationActive()) {
                     closeRoutePlanner(false);
                 }

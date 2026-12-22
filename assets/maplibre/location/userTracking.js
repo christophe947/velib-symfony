@@ -2,6 +2,8 @@ import { isValidGpsPosition, requestUserPosition, startWatchingPosition } from '
 
 let backgroundWatch = null;
 
+export const STANDARD_GPS_POSITION_POLICY = { maximumAge: 10_000, maximumAccuracy: 50 };
+
 export function getLastBackgroundPosition() {
     return backgroundWatch?.position ?? null;
 }
@@ -11,11 +13,23 @@ export function isUsableGpsPosition(position, { maximumAge, maximumAccuracy }, n
         Number.isFinite(position.accuracy) && position.accuracy >= 0 && position.accuracy <= maximumAccuracy;
 }
 
-export async function getRecentUserPosition(policy) {
-    let watchedPosition = getLastBackgroundPosition();
-    if (isUsableGpsPosition(watchedPosition, policy)) {
-        return { position: watchedPosition, fromWatch: true };
+export async function getRecentUserPosition(policy, getAdditionalPositions) {
+    function selectPosition(requestedPosition) {
+        const now = Date.now();
+        const watchedPosition = getLastBackgroundPosition();
+        const candidates = [watchedPosition, ...(getAdditionalPositions?.() ?? []), requestedPosition];
+        let position = null;
+        for (const candidate of candidates) {
+            if (isUsableGpsPosition(candidate, policy, now) &&
+                (!position || candidate.timestamp > position.timestamp)) {
+                position = candidate;
+            }
+        }
+        return { position, fromWatch: position !== null && position === watchedPosition };
     }
+
+    const cached = selectPosition();
+    if (cached.position) return cached;
 
     let requestedPosition;
     let acquisitionError;
@@ -26,15 +40,9 @@ export async function getRecentUserPosition(policy) {
         acquisitionError = error;
     }
 
-    const now = Date.now();
-    watchedPosition = getLastBackgroundPosition();
-    const position = isUsableGpsPosition(requestedPosition, policy, now) ? requestedPosition : null;
-    if (isUsableGpsPosition(watchedPosition, policy, now) &&
-        (!position || watchedPosition.timestamp >= position.timestamp)) {
-        return { position: watchedPosition, fromWatch: true };
-    }
-    if (!position && acquisitionError) throw acquisitionError;
-    return { position, fromWatch: false };
+    const resolved = selectPosition(requestedPosition);
+    if (!resolved.position && acquisitionError) throw acquisitionError;
+    return resolved;
 }
 
 export function start(onPosition, onError) {

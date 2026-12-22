@@ -1,13 +1,11 @@
-import {
-    getUserPositionErrorMessage,
-    requestUserPosition,
-} from '../location/geolocation.js';
+import { getUserPositionErrorMessage } from '../location/geolocation.js';
+import { getRecentUserPosition, STANDARD_GPS_POSITION_POLICY } from '../location/userTracking.js';
 import { renderRoutePlaceSuggestions } from './ui/routePlannerView.js';
 
 const MIN_QUERY_LENGTH = 3;
 const SEARCH_DEBOUNCE_MS = 250;
 
-export function createRoutePlannerController(element, { onChange } = {}) {
+export function createRoutePlannerController(element, { onChange, getAdditionalGpsPositions } = {}) {
     if (!element) {
         return null;
     }
@@ -256,7 +254,9 @@ export function createRoutePlannerController(element, { onChange } = {}) {
         renderSuggestions(field, { loading: true });
 
         try {
-            const position = await requestUserPosition();
+            const { position } = await getRecentUserPosition(
+                STANDARD_GPS_POSITION_POLICY, getAdditionalGpsPositions,
+            );
 
             if (
                 destroyed ||
@@ -266,10 +266,8 @@ export function createRoutePlannerController(element, { onChange } = {}) {
                 return;
             }
 
-            if (!isResolvedPlace(position)) {
-                const error = new Error('The GPS position is invalid.');
-                error.code = 'POSITION_INVALID';
-                throw error;
+            if (!position) {
+                throw Object.assign(new Error('No usable GPS position.'), { code: 'POSITION_UNUSABLE' });
             }
 
             field.selected = {

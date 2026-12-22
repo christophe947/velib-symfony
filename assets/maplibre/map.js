@@ -57,8 +57,6 @@ export {
 let isNavigationActive = false;
 let bicycleDiagnostics;
 
-const RECENTER_POSITION_POLICY = { maximumAge: 10_000, maximumAccuracy: 50 };
-
 let viewModeControl = null;
 
 /**
@@ -234,7 +232,7 @@ class RecenterControl {
                 const activateCompassAfterMove = prepareBackgroundCompass(map, camera.isIn3D());
                 let position = isNavigationActive
                     ? await requestUserPosition()
-                    : (await userTracking.getRecentUserPosition(RECENTER_POSITION_POLICY)).position;
+                    : (await userTracking.getRecentUserPosition(userTracking.STANDARD_GPS_POSITION_POLICY)).position;
                 if (!isCurrent()) return;
 
                 let preserveInterpolation = false;
@@ -245,7 +243,7 @@ class RecenterControl {
                         position = latest;
                         preserveInterpolation = true;
                     }
-                    if (!userTracking.isUsableGpsPosition(position, RECENTER_POSITION_POLICY)) {
+                    if (!userTracking.isUsableGpsPosition(position, userTracking.STANDARD_GPS_POSITION_POLICY)) {
                         alert('La position GPS n’est pas assez récente ou précise. Réessaie.');
                         return;
                     }

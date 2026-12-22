@@ -1046,7 +1046,7 @@ test('confirms pickup before the first GPS fix, orients bicycle navigation and c
     const bicycleStartCalls = { ...calls };
     const progress = [];
     engine.subscribeToProgress((event) => progress.push(event));
-    const firstFix = { ...gpsPosition(0.0012, Date.now() - 4500), speed: 5, heading: 90 };
+    const firstFix = { ...gpsPosition(0.0012, Date.now() - 4500), latitude: 0.00002, speed: 5, heading: 90 };
     onFix(firstFix);
     assert.equal(progress.length, 1);
     assert.equal(progress[0].mode, 'bicycle');
@@ -1054,7 +1054,9 @@ test('confirms pickup before the first GPS fix, orients bicycle navigation and c
     assert.equal(markers.length, 1);
     const [marker] = markers;
     assert.equal(marker.element.classList.contains('is-bicycle-navigation'), true);
-    assert.deepEqual(marker.coordinates, [firstFix.longitude, firstFix.latitude]);
+    assert.deepEqual(marker.coordinates, [firstFix.longitude, 0]);
+    assert.equal(session.getLastKnownPosition(), firstFix);
+    assert.equal(session.getLastReliablePosition(), firstFix);
     assert.ok(marker.rotation > 0 && marker.rotation <= firstFix.heading);
     cameraPreparation.resolve();
     assert.equal(await starting, true);
