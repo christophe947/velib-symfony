@@ -241,7 +241,7 @@ async function createBackgroundCompassHarness(t) {
     const requestUserPosition = () => new Promise((resolve) => gps.push(() => resolve(position)));
     const api = runInNewContext(
         fromSource(mapSource, 'let isNavigationActive').replace(/^export /gm, '') +
-        '\n({ createMap, activateCompass, reactivateCompassIfEligible, setNavigationActive, clearNavigationMap, setUserFollowing })',
+        '\n({ createMap, activateCompass, reactivateCompassIfEligible, setNavigationActive, clearNavigationMap, setUserFollowing, updateNavigationPosition })',
         {
             ...compass, console, window, setTimeout, clearTimeout, createCameraController,
             maplibregl: { Map: MapDouble }, STYLE_URL: '',
@@ -251,7 +251,6 @@ async function createBackgroundCompassHarness(t) {
                     addEventListener(type, handler) { this[type] = handler; },
                 }),
             },
-            requestUserPosition,
             userTracking: {
                 start: noop, stop: noop,
                 getRecentUserPosition: async () => ({ position: await requestUserPosition() }),
@@ -502,9 +501,10 @@ test('après la navigation piétonne, le suivi 3D réutilise la permission et le
 
     app.stopCompass();
     app.setNavigationActive(true, null, 'bicycle', app.map);
-    const recentered = app.recenter();
-    app.gps[0]();
-    await recentered;
+    await app.recenter();
+    assert.equal(app.gps.length, 0);
+    const fix = { longitude: 2, latitude: 48, timestamp: Date.now() };
+    assert.equal(app.updateNavigationPosition(app.map, fix, fix), true);
     await app.finishMovement();
     app.assertListeners(0);
     assert.equal(app.permissions.length, 1);

@@ -12,7 +12,6 @@ import {
     hideUserMarkerCompass,
     setUserMarkerNavigationMode,
     showUserMarkerDirection,
-    requestUserPosition,
     getUserPositionErrorMessage,
 } from './location/geolocation.js';
 import * as userTracking from './location/userTracking.js';
@@ -229,26 +228,32 @@ class RecenterControl {
                 camera.getInteractionId() === interactionId;
 
             try {
+                if (isNavigationActive) {
+                    if (!camera.recenter(camera.getLastGpsPosition(), undefined, { voluntary: true })) {
+                        camera.recenterOnNextNavigationFix({
+                            voluntary: true,
+                            isCurrent,
+                            onTimeout: () => alert(
+                                'Aucun relevé GPS récent. Réessaie lorsque le signal sera disponible.',
+                            ),
+                        });
+                    }
+                    return;
+                }
+
                 const activateCompassAfterMove = prepareBackgroundCompass(map, camera.isIn3D());
-                let position = isNavigationActive
-                    ? await requestUserPosition()
-                    : (await userTracking.getRecentUserPosition(userTracking.STANDARD_GPS_POSITION_POLICY)).position;
+                let { position } = await userTracking.getRecentUserPosition(userTracking.STANDARD_GPS_POSITION_POLICY);
                 if (!isCurrent()) return;
 
-                let preserveInterpolation = false;
-                if (!isNavigationActive) {
-                    // Un fix déjà accepté peut être en cours d’interpolation ou provenir d’une écriture ponctuelle.
-                    const latest = camera.getLastGpsPosition();
-                    if (latest && (!position || latest.timestamp >= position.timestamp)) {
-                        position = latest;
-                        preserveInterpolation = true;
-                    }
-                    if (!userTracking.isUsableGpsPosition(position, userTracking.STANDARD_GPS_POSITION_POLICY)) {
-                        alert('La position GPS n’est pas assez récente ou précise. Réessaie.');
-                        return;
-                    }
-                    if (!preserveInterpolation) showUserMarker(map, position);
+                // Un fix déjà accepté peut être en cours d’interpolation ou provenir d’une écriture ponctuelle.
+                const latest = camera.getLastGpsPosition();
+                const preserveInterpolation = latest !== null && (!position || latest.timestamp >= position.timestamp);
+                if (preserveInterpolation) position = latest;
+                if (!userTracking.isUsableGpsPosition(position, userTracking.STANDARD_GPS_POSITION_POLICY)) {
+                    alert('La position GPS n’est pas assez récente ou précise. Réessaie.');
+                    return;
                 }
+                if (!preserveInterpolation) showUserMarker(map, position);
                 const movement = recenterOnUser(map, position, { voluntary: true, preserveInterpolation });
                 activateCompassAfterMove?.(movement);
                 startBackgroundUserTracking(map);

@@ -569,7 +569,6 @@ test('le bouton de recentrage reprend volontairement le suivi après un geste', 
                 addEventListener(_, handler) { this.click = handler; },
             }),
         },
-        requestUserPosition: async () => position,
         getCameraController: () => camera, prepareBackgroundCompass: () => undefined,
         isNavigationActive: true, startBackgroundUserTracking() {},
         recenterOnUser: (_, fix, options) => camera.recenter(fix, undefined, options),
@@ -578,6 +577,9 @@ test('le bouton de recentrage reprend volontairement le suivi après un geste', 
     control.onAdd(map);
     await control.button.click();
 
+    assert.equal(camera.isFollowing(), false);
+    assert.equal(map.moves.length, 0);
+    assert.equal(camera.updateNavigationVisualPosition(position, position), true);
     assert.equal(camera.isFollowing(), true);
     assert.equal(map.moves.length, 1);
     assert.equal(map.moves[0].zoom, 17.5);
@@ -1303,7 +1305,7 @@ async function setupBackgroundWatch(t, { deferRecenter = false, captureAlerts = 
             showUserMarkerDirection: noop, hideUserMarkerCompass: noop, setUserMarkerNavigationMode: noop,
             stopCompass: noop, getCompassRequestId: noop, canReactivateCompass: () => false,
             requestCompassPermission: async () => {},
-            requestUserPosition, getUserPositionErrorMessage,
+            getUserPositionErrorMessage,
             alert(message) {
                 if (!captureAlerts) assert.fail(message);
                 alerts.push(message);
@@ -1646,15 +1648,56 @@ test('la vitesse GPS fiable raccourcit le vol sans le relancer sur les nouveaux 
     assert.equal(frames.pending, 0);
 });
 
+test('recentrage actif sans acquisition avec une projection récente', async (t) => {
+    const { api, map, gps, time, markers, camera, recenter } =
+        await setupBackgroundWatch(t, { deferRecenter: true });
+    api.setNavigationActive(true, null, 'bicycle', map);
+    const raw = { ...fix(time + 500), longitude: 2.001 };
+    assert.equal(api.updateNavigationPosition(map, raw, { ...raw, longitude: 2.002 }), true);
+    map.emit('touchstart');
+
+    await recenter();
+
+    assert.deepEqual(map.moves.at(-1)?.center, [2.002, 48]);
+    assert.equal(gps.length, 0);
+    assert.equal(camera.isFollowing(), true);
+    assert.equal(markers.at(-1), 2.002);
+    assert.equal(map.movement.options.essential, false);
+    map.endMovement();
+});
+
+test('recentrage actif en attente du premier fix malgré un suivi suspendu', async (t) => {
+    const { api, map, frames, gps, time, markers, camera, recenter, button } =
+        await setupBackgroundWatch(t, { deferRecenter: true });
+    api.setNavigationActive(true, null, 'pedestrian', map);
+    map.emit('touchstart');
+
+    await recenter();
+    assert.deepEqual(map.moves, []);
+    assert.equal(camera.isFollowing(), false);
+    assert.equal(button.disabled, false);
+    assert.equal(api.updateNavigationPosition(map, fix(time - 27_000), fix(time - 27_000)), false);
+
+    const raw = { ...fix(time + 500), longitude: 2.001 };
+    assert.equal(api.updateNavigationPosition(map, raw, { ...raw, longitude: 2.002 }), true);
+    assert.deepEqual(map.moves.at(-1)?.center, [2.002, 48]);
+    assert.equal(gps.length, 0);
+    assert.equal(camera.isFollowing(), true);
+    assert.equal(markers.at(-1), 2.002);
+    map.endMovement();
+    frames.step(800);
+    assert.equal(frames.pending, 0);
+    assert.equal(map.listenerCount('moveend'), 0);
+});
+
 for (const mode of ['bicycle', 'pedestrian']) {
-    test(`recentrage GPS en navigation ${mode} : le fix dépassé conserve la projection et son interpolation`, async (t) => {
+    test(`recentrage GPS en navigation ${mode} : le fix courant conserve la projection et son interpolation`, async (t) => {
         const { api, map, frames, time, gps, camera, markers, recenter } =
             await setupBackgroundWatch(t, { deferRecenter: true });
         map.pitch = 55;
         map.emit('pitch');
         const initial = { ...fix(time + 500), heading: 90 };
         api.setNavigationActive(true, initial, mode, map);
-        const pending = recenter();
         const current = { ...initial, longitude: 2.001, timestamp: time + 1_500 };
         const projected = { ...current, longitude: 2.0015 };
         assert.equal(api.updateNavigationPosition(map, current, projected), true);
@@ -1662,10 +1705,13 @@ for (const mode of ['bicycle', 'pedestrian']) {
         const lastShown = markers.at(-1);
         const count = markers.length;
         const cameraUpdates = map.jumps.length;
-        gps[0].resolve({ ...initial, heading: 0 });
-        await pending;
+        await recenter();
 
+        assert.equal(gps.length, 0);
         assert.deepEqual(map.moves.at(-1).center, [lastShown, 48]);
+        assert.equal(map.movement.options.zoom, 17.5);
+        assert.equal(map.movement.options.pitch, 55);
+        assert.equal(map.movement.options.duration, 500);
         assert.equal(markers.length, count);
         assert.equal(frames.pending, 1);
         frames.step(575);
@@ -1685,40 +1731,149 @@ for (const mode of ['bicycle', 'pedestrian']) {
 }
 
 for (const [label, offset] of [['dépassé', -1_000], ['à timestamp identique', 0], ['plus récent', 100]]) {
-    test(`recentrage GPS en navigation : fix ${label} après convergence`, async (t) => {
-        const { api, map, frames, time, gps, markers, recenter } =
-            await setupBackgroundWatch(t, { deferRecenter: true });
+    test(`commande caméra en navigation : fix ${label} après convergence`, async (t) => {
+        const { api, map, frames, time, camera, markers } = await setupBackgroundWatch(t);
         const current = { ...fix(time + 1_000), longitude: 2.001 };
         const projected = { ...current, longitude: 2.002 };
         api.setNavigationActive(true, null, 'bicycle', map);
         assert.equal(api.updateNavigationPosition(map, current, projected), true);
         const previousCount = markers.length;
-        const pending = recenter();
         const acquired = { ...current, longitude: 2.003, timestamp: current.timestamp + offset };
-        gps[0].resolve(acquired);
-        await pending;
+        const movement = camera.recenter(acquired, undefined, { voluntary: true });
         const expected = offset > 0 ? acquired.longitude : projected.longitude;
         assert.deepEqual(map.moves.at(-1).center, [expected, 48]);
         assert.equal(markers.at(-1), expected);
         assert.equal(markers.length, previousCount + (offset > 0 ? 1 : 0));
         map.endMovement();
+        assert.equal(await movement, true);
         frames.step(725);
         assert.equal(frames.pending, 0);
     });
 }
 
-test('recentrage GPS en navigation : aucun déplacement si aucun fix récent n’est exploitable', async (t) => {
-    const { api, map, gps, markers, recenter } =
-        await setupBackgroundWatch(t, { deferRecenter: true });
+test('recentrage actif : des fixes invalides laissent expirer l’attente sans reprendre le suivi', async (t) => {
+    const { api, map, gps, markers, recenter, button, camera, frames, alerts } =
+        await setupBackgroundWatch(t, { deferRecenter: true, captureAlerts: true });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     api.setNavigationActive(true, null, 'bicycle', map);
     const before = markers.slice();
+    await recenter();
     for (const point of [fix(Date.now() - 11_000), { ...fix(), longitude: 181 }]) {
-        const pending = recenter();
-        gps.at(-1).resolve(point);
-        await pending;
+        assert.equal(api.updateNavigationPosition(map, point, point), false);
         assert.deepEqual(map.moves, []);
         assert.deepEqual(markers, before);
     }
+    assert.equal(button.disabled, false);
+    t.mock.timers.tick(9_999);
+    assert.deepEqual(alerts, []);
+    t.mock.timers.tick(1);
+    assert.equal(alerts.length, 1);
+    assert.match(alerts[0], /Aucun relevé GPS récent/);
+    const lateFix = fix();
+    assert.equal(api.updateNavigationPosition(map, lateFix, lateFix), true);
+    assert.equal(camera.isFollowing(), false);
+    assert.equal(gps.length, 0);
+    assert.equal(frames.pending, 0);
+    assert.deepEqual(map.moves, []);
+    assert.equal(map.listenerCount('moveend'), 0);
+});
+
+test('recentrage actif : un fix périmé attend le watch et préserve le déplacement du marqueur', async (t) => {
+    const { api, map, frames, gps, time, markers, camera, recenter } =
+        await setupBackgroundWatch(t, { deferRecenter: true });
+    const raw = { ...fix(time + 500), longitude: 2.001 };
+    const projected = { ...raw, longitude: 2.0015 };
+    api.setNavigationActive(true, null, 'bicycle', map);
+    assert.equal(api.updateNavigationPosition(map, raw, projected), true);
+    t.mock.method(Date, 'now', () => raw.timestamp + 10_001);
+
+    await recenter();
+    assert.deepEqual(map.moves, []);
+    assert.equal(camera.isFollowing(), false);
+
+    const next = { ...raw, longitude: 2.002, timestamp: Date.now() };
+    const target = { ...next, longitude: 2.0025 };
+    const count = markers.length;
+    assert.equal(api.updateNavigationPosition(map, next, target), true);
+    assert.equal(markers.length, count);
+    assert.deepEqual(map.moves.at(-1).center, [projected.longitude, 48]);
+    assert.equal(frames.pending, 1);
+    frames.step(825);
+    assert.ok(markers.at(-1) > projected.longitude && markers.at(-1) < target.longitude);
+    map.endMovement();
+    frames.step(1_425);
+    assert.deepEqual(map.center, [target.longitude, 48]);
+    assert.equal(markers.at(-1), target.longitude);
+    assert.equal(frames.pending, 0);
+    assert.equal(map.listenerCount('moveend'), 0);
+    assert.equal(gps.length, 0);
+});
+
+for (const action of ['geste', 'recherche', 'station', 'arrêt', 'nouvelle session', 'bascule 2D/3D']) {
+    test(`recentrage actif : ${action} annule la demande en attente d’un fix`, async (t) => {
+        const app = await setupBackgroundWatch(t, { deferRecenter: true, captureAlerts: true });
+        const { api, map, frames, time, camera, alerts, recenter } = app;
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        api.setNavigationActive(true, null, 'bicycle', map);
+        api.stopBackgroundUserTracking();
+        await recenter();
+
+        if (action === 'geste') {
+            map.emit('touchstart');
+        } else if (action === 'recherche') {
+            const { input } = await setupSearch(app);
+            input.value = '';
+            input.dispatchEvent(new Event('input'));
+        } else if (action === 'station') {
+            app.selectStation({ id: 8 });
+        } else if (action === 'bascule 2D/3D') {
+            const switching = camera.setView();
+            map.endMovement();
+            await switching;
+        } else if (action === 'arrêt') {
+            api.clearNavigationMap(map);
+        } else {
+            api.setNavigationActive(true, null, 'pedestrian', map);
+        }
+
+        const moves = map.moves.length;
+        const raw = { ...fix(time + 500), longitude: 2.001 };
+        assert.equal(api.updateNavigationPosition(map, raw, { ...raw, longitude: 2.002 }), action !== 'arrêt');
+        t.mock.timers.tick(10_000);
+        assert.equal(map.moves.length, moves);
+        assert.equal(camera.isFollowing(), false);
+        assert.deepEqual(alerts, []);
+        assert.equal(frames.pending, 0);
+        assert.equal(map.listenerCount('moveend'), 0);
+    });
+}
+
+test('recentrage actif : un second clic renouvelle l’attente sans doubler le mouvement', async (t) => {
+    const { api, map, frames, time, alerts, gps, button, recenter } =
+        await setupBackgroundWatch(t, { deferRecenter: true, captureAlerts: true });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    api.setNavigationActive(true, null, 'bicycle', map);
+    map.reducedMotion = true;
+    await recenter();
+    assert.equal(button.disabled, false);
+    t.mock.timers.tick(5_000);
+    await recenter();
+    t.mock.timers.tick(5_000);
+    assert.deepEqual(alerts, []);
+
+    const raw = { ...fix(time + 500), longitude: 2.001 };
+    const displayed = { ...raw, longitude: 2.002 };
+    assert.equal(api.updateNavigationPosition(map, raw, displayed), true);
+    assert.equal(map.moves.length, 1);
+    assert.equal(map.moves[0].essential, false);
+    assert.equal(map.movement, null);
+    assert.deepEqual(map.center, [displayed.longitude, 48]);
+    frames.step(250);
+    assert.equal(frames.pending, 0);
+    assert.equal(map.listenerCount('moveend'), 0);
+    t.mock.timers.tick(10_000);
+    assert.deepEqual(alerts, []);
+    assert.equal(gps.length, 0);
 });
 
 for (const context of ['geste', 'station', 'navigation', 'navigation arrêtée']) {
