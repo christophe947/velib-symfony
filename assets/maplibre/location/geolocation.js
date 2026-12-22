@@ -2,6 +2,13 @@ import * as maplibregl from '/maplibre-assets/maplibre-gl.mjs';
 
 const userMarkers = new WeakMap();
 
+export function isValidGpsPosition(position, now) {
+    return !!position &&
+        Number.isFinite(position.latitude) && Math.abs(position.latitude) <= 90 &&
+        Number.isFinite(position.longitude) && Math.abs(position.longitude) <= 180 &&
+        Number.isFinite(position.timestamp) && position.timestamp > 0 && position.timestamp <= now;
+}
+
 export function showUserMarker(map, position, bicycleDiagnostics) {
     let userMarkerState = userMarkers.get(map);
 

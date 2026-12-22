@@ -35,6 +35,11 @@ const restoreCameraSource = panelSource.match(
 )[0];
 const mapSource = await readFile(new URL('../assets/maplibre/map.js', import.meta.url), 'utf8');
 const searchSource = await readFile(new URL('../assets/maplibre/search/search.js', import.meta.url), 'utf8');
+const geolocationSource = await readFile(new URL('../assets/maplibre/location/geolocation.js', import.meta.url), 'utf8');
+const maplibreUrl = new URL('../public/maplibre-assets/maplibre-gl.mjs', import.meta.url).href;
+const { isValidGpsPosition } = await import(
+    `data:text/javascript;base64,${Buffer.from(geolocationSource.replace('/maplibre-assets/maplibre-gl.mjs', maplibreUrl)).toString('base64')}`
+);
 const recenterControlSource = mapSource.match(/class RecenterControl \{[^]*?\r?\n\}/)[0];
 
 const position = { longitude: 2, latitude: 48 };
@@ -1249,6 +1254,7 @@ async function setupBackgroundWatch(t, { deferRecenter = false } = {}) {
     const userTracking = runInNewContext(
         trackingSource.replace(/^import .*$/m, '').replace(/^export /gm, '') + '\n({ start, stop })',
         {
+            isValidGpsPosition,
             startWatchingPosition(position, error) {
                 watches.push({ position, error });
                 return 0; // Même identifiant après chaque redémarrage.
@@ -1598,8 +1604,11 @@ async function setupSearch(app) {
         if (eventData?.cameraTransition) flyTo(options, eventData);
         else map.flight = options;
     };
-    const initSearch = runInNewContext(`(${searchSource.slice(searchSource.indexOf('async function initSearch'))})`, {
+    const searchBody = searchSource.slice(searchSource.indexOf('const NEARBY_POSITION_MAX_AGE_MS'));
+    const initSearch = runInNewContext(`${searchBody.replace('export async function', 'async function')}\ninitSearch`, {
         ...api, document, window: {}, Event, clearTimeout, setTimeout, requestUserPosition,
+        isValidGpsPosition,
+        getLastBackgroundPosition: () => null,
         Fuse: class {},
         subscribeToDisplayMode() {},
         subscribeToSelectedStation() {},

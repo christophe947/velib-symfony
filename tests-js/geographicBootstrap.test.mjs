@@ -119,7 +119,7 @@ async function createHarness(t, loadGeo, addressReady, { delayLocation = false }
                 if (delayLocation) {
                     pendingLocations.push({ callback, onError, options });
                 } else {
-                    callback({ coords: initialStation });
+                    callback({ coords: { ...initialStation, accuracy: 5 }, timestamp: Date.now() });
                 }
             },
         } },
@@ -164,8 +164,9 @@ async function createHarness(t, loadGeo, addressReady, { delayLocation = false }
     }
 
     const url = pathToFileURL(join(directory, 'map.js'));
-    const [{ createMap, startBackgroundUserTracking }, { initSearch }, state] = await Promise.all([
+    const [{ createMap, startBackgroundUserTracking }, { initSearch }, state, tracking] = await Promise.all([
         import(url), import(new URL('search/search.js', url)), import(new URL('shared/state.js', url)),
+        import(new URL('location/userTracking.js', url)),
     ]);
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const { map, styleReady, updateStationData } = createMap();
@@ -184,7 +185,7 @@ async function createHarness(t, loadGeo, addressReady, { delayLocation = false }
 
     return {
         map, results, locationButton, updateStationData, searchApi, requests, state, pendingLocations,
-        frames, startBackgroundUserTracking,
+        frames, startBackgroundUserTracking, tracking,
         get locationRequests() { return locationRequests; },
         async loadStyle() {
             map.emit('style.load');
@@ -322,32 +323,221 @@ test('loads both geographic layers after a shared retry of a transient failure',
 });
 
 const loadContours = (url) => url.includes('arrondissements') ? arrondissement : commune;
-const gpsFix = { coords: { latitude: 48.801, longitude: 2.401 } };
+const gpsFix = {
+    coords: { latitude: 48.801, longitude: 2.401, accuracy: 5 },
+    get timestamp() { return Date.now(); },
+};
 
-test('GPS search respects the background marker timeline without changing flyTo or results', async (t) => {
+const secondStation = {
+    ...initialStation, id: '43', name: 'Station des Fleurs', latitude: 48.801, longitude: 2.401,
+};
+
+async function setupNearbySearch(t) {
     const app = await createHarness(t, loadContours, undefined, { delayLocation: true });
     await app.loadStyle();
-    let onFix;
-    navigator.geolocation.watchPosition = (callback) => { onFix = callback; return 1; };
+    const time = 1_000_000;
+    let now = time;
+    t.mock.method(Date, 'now', () => now);
+    const watches = [];
+    const clearedWatches = [];
+    navigator.geolocation.watchPosition = (callback) => { watches.push(callback); return 1; };
+    navigator.geolocation.clearWatch = (id) => clearedWatches.push(id);
+    app.searchApi.updateStations([initialStation, secondStation]);
+    return { app, time, watches, clearedWatches, advance: (ms) => { now += ms; } };
+}
+
+test('GPS search uses the fresh background fix for both ranking and camera without resetting interpolation', async (t) => {
+    const { app, time, watches } = await setupNearbySearch(t);
     app.startBackgroundUserTracking(app.map);
-    const time = Date.now() - 3_000;
-    onFix({ coords: initialStation, timestamp: time });
-    onFix({ ...gpsFix, timestamp: time + 1_000 });
+    watches[0]({ coords: initialStation, timestamp: time - 6_000 });
+    watches[0]({ ...gpsFix, timestamp: time - 500 });
     assert.equal(app.frames.size, 1);
 
     await app.locate();
-    app.pendingLocations[0].callback({ ...gpsFix, timestamp: time + 500 });
-    await setImmediate();
+    assert.deepEqual({
+        flight: app.map.flight,
+        ranking: app.results.innerHTML.match(/Station des (?:Lilas|Fleurs)/g),
+    }, {
+        flight: { center: [2.401, 48.801], zoom: 15 },
+        ranking: [secondStation.name, initialStation.name],
+    });
+    assert.equal(app.locationRequests, 0);
+    assert.equal(app.locationButton.disabled, false);
     assert.deepEqual(app.map.marker.getLngLat(), { lng: 2.4, lat: 48.8 });
     assert.equal(app.frames.size, 1);
-    assert.deepEqual(app.map.flight, { center: [2.401, 48.801], zoom: 15 });
-    assert.match(app.results.innerHTML, /Votre position/);
+});
+
+test('GPS search prefers a fresher watch fix received during the single browser request', async (t) => {
+    const { app, time, watches } = await setupNearbySearch(t);
+    app.startBackgroundUserTracking(app.map);
+    watches[0]({ coords: initialStation, timestamp: time - 6_000 });
 
     await app.locate();
-    app.pendingLocations[1].callback({ coords: { longitude: 2.402, latitude: 48.802 }, timestamp: time + 2_000 });
+    watches[0]({ ...gpsFix, timestamp: time - 500 });
+    app.pendingLocations[0].callback({ coords: { ...initialStation, accuracy: 5 }, timestamp: time - 1_000 });
     await setImmediate();
-    assert.deepEqual(app.map.marker.getLngLat(), { lng: 2.402, lat: 48.802 });
-    assert.equal(app.frames.size, 0);
+    assert.deepEqual(app.map.flight, { center: [2.401, 48.801], zoom: 15 });
+    assert.ok(app.results.innerHTML.indexOf(secondStation.name) >= 0);
+    assert.ok(app.results.innerHTML.indexOf(secondStation.name) < app.results.innerHTML.indexOf(initialStation.name));
+    assert.equal(app.locationRequests, 1);
+    assert.deepEqual(app.map.marker.getLngLat(), { lng: 2.4, lat: 48.8 });
+    assert.equal(app.frames.size, 1);
+});
+
+test('GPS search accepts precisely 5 seconds and 50 metres', async (t) => {
+    const { app, time, watches } = await setupNearbySearch(t);
+    app.startBackgroundUserTracking(app.map);
+    watches[0]({ coords: { ...gpsFix.coords, accuracy: 50 }, timestamp: time - 5_000 });
+
+    await app.locate();
+    assert.equal(app.locationRequests, 0);
+    assert.deepEqual(app.map.flight, { center: [2.401, 48.801], zoom: 15 });
+    assert.equal(app.locationButton.disabled, false);
+});
+
+test('GPS search falls back once for an inadmissible watch fix and rejects the same data from the browser', async (t) => {
+    const { app, time, watches } = await setupNearbySearch(t);
+    for (const [label, overrides, coords] of [
+        ['stale timestamp', { timestamp: time - 5_001 }],
+        ['missing timestamp', { timestamp: undefined }],
+        ['NaN timestamp', { timestamp: NaN }],
+        ['nonpositive timestamp', { timestamp: 0 }],
+        ['future timestamp', { timestamp: time + 1 }],
+        ['outside latitude range', {}, { latitude: 91 }],
+        ['outside longitude range', {}, { longitude: -181 }],
+        ['invalid coordinates', {}, { longitude: NaN }],
+        ['poor accuracy', {}, { accuracy: 50.01 }],
+        ['missing accuracy', {}, { accuracy: undefined }],
+        ['negative accuracy', {}, { accuracy: -1 }],
+        ['NaN accuracy', {}, { accuracy: NaN }],
+        ['infinite accuracy', {}, { accuracy: Infinity }],
+    ]) {
+        app.tracking.start();
+        const fix = { ...gpsFix, ...overrides, coords: { ...gpsFix.coords, ...coords } };
+        watches.at(-1)(fix);
+        const requestsBefore = app.locationRequests;
+
+        await app.locate();
+        assert.equal(app.locationRequests, requestsBefore + 1, label);
+        assert.equal(app.pendingLocations.at(-1).options.maximumAge, 5_000, label);
+        app.pendingLocations.at(-1).callback(fix);
+        await setImmediate();
+        assert.match(app.results.innerHTML, /pas assez récente ou précise/, label);
+        assert.equal(app.locationButton.disabled, false, label);
+        assert.equal(app.map.flight, undefined, label);
+        assert.equal(app.map.marker, undefined, label);
+        assert.equal(app.locationRequests, requestsBefore + 1, label);
+        app.tracking.stop();
+    }
+});
+
+for (const newer of [false, true]) {
+    test(`GPS search prefers the ${newer ? 'newer browser fix' : 'watch fix at equal timestamps'}`, async (t) => {
+        const { app, time, watches } = await setupNearbySearch(t);
+        app.startBackgroundUserTracking(app.map);
+        watches[0]({ coords: initialStation, timestamp: time - 6_000 });
+        await app.locate();
+        watches[0]({ ...gpsFix, timestamp: time - 500 });
+        app.pendingLocations[0].callback({
+            coords: { ...initialStation, accuracy: 5 }, timestamp: time - (newer ? 400 : 500),
+        });
+        await setImmediate();
+
+        assert.deepEqual(app.map.flight, { center: newer ? [2.4, 48.8] : [2.401, 48.801], zoom: 15 });
+        assert.deepEqual(app.results.innerHTML.match(/Station des (?:Lilas|Fleurs)/g),
+            newer ? [initialStation.name, secondStation.name] : [secondStation.name, initialStation.name]);
+        assert.equal(app.frames.size, newer ? 0 : 1);
+        assert.equal(app.locationRequests, 1);
+    });
+}
+
+test('GPS search checks the age of both fixes again when the browser responds', async (t) => {
+    const { app, time, watches, advance } = await setupNearbySearch(t);
+    app.startBackgroundUserTracking(app.map);
+    await app.locate();
+    watches[0]({ ...gpsFix, timestamp: time - 4_000 });
+    advance(2_000);
+    app.pendingLocations[0].callback({ ...gpsFix, timestamp: time - 3_001 });
+    await setImmediate();
+
+    assert.match(app.results.innerHTML, /pas assez récente ou précise/);
+    assert.equal(app.map.flight, undefined);
+    assert.equal(app.locationButton.disabled, false);
+    assert.equal(app.locationRequests, 1);
+});
+
+test('the watch retains only chronological raw fixes and forgets them on stop even when its ID is reused', async (t) => {
+    const { app, time, watches, clearedWatches } = await setupNearbySearch(t);
+    const received = [];
+    const watchFix = { ...gpsFix, coords: { ...gpsFix.coords, heading: 120, speed: 4 } };
+    app.tracking.start((position) => received.push(position));
+    watches[0](watchFix);
+    const retained = app.tracking.getLastBackgroundPosition();
+    assert.deepEqual(retained, { ...watchFix.coords, timestamp: time });
+
+    watches[0]({ coords: initialStation, timestamp: time });
+    watches[0]({ ...gpsFix, timestamp: time - 1 });
+    watches[0]({ ...gpsFix, timestamp: time + 1 });
+    assert.deepEqual(received.map(({ timestamp }) => timestamp), [time, time, time - 1, time + 1]);
+    assert.equal(app.tracking.getLastBackgroundPosition(), retained);
+
+    app.tracking.stop();
+    watches[0](watchFix);
+    assert.equal(app.tracking.getLastBackgroundPosition(), null);
+    assert.deepEqual(clearedWatches, [1]);
+    app.tracking.start((position) => received.push(position));
+    watches[1]({ ...watchFix, timestamp: time - 2 });
+    watches[0](watchFix);
+    assert.equal(received.length, 5);
+    assert.deepEqual(app.tracking.getLastBackgroundPosition(), { ...watchFix.coords, timestamp: time - 2 });
+});
+
+test('transient GPS errors can use a fresh watch fix, while permission denial cannot', async (t) => {
+    const { app, watches } = await setupNearbySearch(t);
+    for (const code of [1, 2, 3]) {
+        app.startBackgroundUserTracking(app.map);
+        await app.locate();
+        watches.at(-1)(gpsFix);
+        app.pendingLocations.at(-1).onError({ code });
+        await setImmediate();
+
+        if (code === 1) {
+            assert.match(app.results.innerHTML, /Autorise la localisation/);
+            assert.equal(app.map.flight, undefined);
+        } else {
+            assert.match(app.results.innerHTML, /Votre position/);
+            assert.deepEqual(app.map.flight, { center: [2.401, 48.801], zoom: 15 });
+        }
+        assert.equal(app.locationRequests, code);
+        assert.equal(app.locationButton.disabled, false);
+        app.tracking.stop();
+    }
+});
+
+test('a GPS timeout with no fresh fix clears loading without ranking or moving the map', async (t) => {
+    const { app } = await setupNearbySearch(t);
+    await app.locate();
+    app.pendingLocations[0].onError({ code: 3 });
+    await setImmediate();
+
+    assert.match(app.results.innerHTML, /n’a pas pu être récupérée/);
+    assert.equal(app.locationButton.disabled, false);
+    assert.equal(app.map.flight, undefined);
+    assert.equal(app.locationRequests, 1);
+});
+
+test('a manual camera gesture during GPS still permits ranking but no camera or marker write', async (t) => {
+    const { app } = await setupNearbySearch(t);
+    await app.locate();
+    app.map.emit('dragstart');
+    app.pendingLocations[0].callback(gpsFix);
+    await setImmediate();
+
+    assert.deepEqual(app.results.innerHTML.match(/Station des (?:Lilas|Fleurs)/g), [secondStation.name, initialStation.name]);
+    assert.equal(app.map.flight, undefined);
+    assert.equal(app.map.marker, undefined);
+    assert.equal(app.locationButton.disabled, false);
+    assert.equal(app.locationRequests, 1);
 });
 
 test('a later text query supersedes an in-flight GPS search', async (t) => {
@@ -454,6 +644,6 @@ test('an older GPS fix arriving last cannot replace a newer GPS fix', async (t) 
     assert.equal(app.results.innerHTML, latestHtml);
     assert.deepEqual(app.map.flight, { center: [2.401, 48.801], zoom: 15 });
     assert.deepEqual(app.pendingLocations[1].options, {
-        enableHighAccuracy: true, timeout: 10000, maximumAge: 60000,
+        enableHighAccuracy: true, timeout: 10000, maximumAge: 5000,
     });
 });
