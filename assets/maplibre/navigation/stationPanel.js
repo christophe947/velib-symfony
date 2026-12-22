@@ -502,7 +502,7 @@ function handleRoutePlannerStateChange(selections, map) {
 
     cancelPlannerCalculation();
 
-    if (selections?.origin?.type === 'current-location') {
+    if (!isNavigationStarted() && selections?.origin?.type === 'current-location') {
         rememberUserGpsPosition(map, selections.origin);
     }
 

@@ -6,6 +6,7 @@ import {
 import {
     getCameraInteractionId,
     invalidateCameraInteraction,
+    isNavigationActive,
     setUserFollowing,
     showUserMarker,
 } from '../map.js';
@@ -454,7 +455,7 @@ export async function initSearch(map) {
             if (interactionId === getCameraInteractionId()) {
                 setUserFollowing(false);
                 map.flyTo({ center: [longitude, latitude], zoom: 15 });
-                if (!fromWatch) showUserMarker(map, position);
+                if (!fromWatch && !isNavigationActive) showUserMarker(map, position);
             }
 
             const nearbyStations = findNearbyStations(latitude, longitude, stations, 8, 3000);

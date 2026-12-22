@@ -1279,6 +1279,7 @@ async function setupBackgroundWatch(t, { deferRecenter = false, captureAlerts = 
     const api = runInNewContext(
         mapSource.slice(mapSource.indexOf('let isNavigationActive')).replace(/^export /gm, '') +
         '\n({ createMap, startBackgroundUserTracking, stopBackgroundUserTracking, showUserMarker,' +
+        ' get isNavigationActive() { return isNavigationActive; },' +
         ' setNavigationActive, clearNavigationMap, updateNavigationPosition, setUserFollowing, requestNavigation3DView,' +
         ' getCameraInteractionId, invalidateCameraInteraction: typeof invalidateCameraInteraction === "function" ? invalidateCameraInteraction : undefined })',
         {
@@ -1763,6 +1764,7 @@ async function setupSearch(app) {
     const searchBody = searchSource.slice(searchSource.indexOf('const NEARBY_POSITION_POLICY'));
     const initSearch = runInNewContext(`${searchBody.replace('export async function', 'async function')}\ninitSearch`, {
         ...api, document, window: {}, Event, clearTimeout, setTimeout,
+        get isNavigationActive() { return api.isNavigationActive; },
         getRecentUserPosition: userTracking.getRecentUserPosition,
         Fuse: class {},
         subscribeToDisplayMode() {},
@@ -1774,6 +1776,66 @@ async function setupSearch(app) {
     await initSearch(map);
     return { input, locationButton, results };
 }
+
+for (const [mode, interpolate] of [['pedestrian', false], ['bicycle', true]]) {
+    test(`« Autour de moi » garde la projection en navigation ${mode} et conserve son cadrage`, async (t) => {
+        const app = await setupBackgroundWatch(t, { deferRecenter: true });
+        const { api, map, frames, gps, time, markers, camera } = app;
+        const { locationButton, results } = await setupSearch(app);
+        api.setNavigationActive(true, null, mode, map);
+        api.stopBackgroundUserTracking();
+        let raw = { ...fix(time + 1_000), longitude: 2.001 };
+        const projected = { ...raw, longitude: 2.0015 };
+        assert.equal(api.updateNavigationPosition(map, raw, projected), true);
+        assert.equal(markers.at(-1), projected.longitude);
+
+        if (interpolate) {
+            raw = { ...raw, timestamp: time + 1_500, longitude: 2.002 };
+            assert.equal(api.updateNavigationPosition(map, raw, { ...raw, longitude: 2.0025 }), true);
+            frames.step(475);
+            assert.equal(markers.at(-1), 2.002);
+        }
+
+        const beforeSearch = markers.slice();
+        const heading = camera.getNavigationOrientationHeading();
+        locationButton.dispatchEvent(new Event('click'));
+        const point = { ...raw, longitude: 2.003, timestamp: raw.timestamp + (interpolate ? 100 : -100) };
+        gps[0].resolve(point);
+        await new Promise(setImmediate);
+
+        assert.equal(results.innerHTML, 'Votre position');
+        assert.deepEqual(Array.from(map.flight.center), [point.longitude, point.latitude]);
+        assert.equal(map.flight.zoom, 15);
+        assert.deepEqual(markers, beforeSearch);
+        assert.equal(camera.getLastGpsPosition(), raw);
+        assert.equal(camera.getNavigationOrientationHeading(), heading);
+        assert.equal(frames.pending, interpolate ? 1 : 0);
+        if (interpolate) {
+            frames.step(725);
+            assert.equal(markers.at(-1), 2.0025);
+            assert.equal(frames.pending, 0);
+        }
+    });
+}
+
+test('« Autour de moi » conserve ses résultats quand la navigation démarre pendant le GPS', async (t) => {
+    const app = await setupBackgroundWatch(t, { deferRecenter: true });
+    const { api, map, gps, time, markers } = app;
+    const { locationButton, results } = await setupSearch(app);
+    locationButton.dispatchEvent(new Event('click'));
+
+    api.setNavigationActive(true, null, 'bicycle', map);
+    api.stopBackgroundUserTracking();
+    const raw = { ...fix(time + 1_000), longitude: 2.001 };
+    assert.equal(api.updateNavigationPosition(map, raw, { ...raw, longitude: 2.0015 }), true);
+    gps[0].resolve({ ...raw, longitude: 2.003, timestamp: time + 1_100 });
+    await new Promise(setImmediate);
+
+    assert.equal(results.innerHTML, 'Votre position');
+    assert.equal(locationButton.disabled, false);
+    assert.equal(map.flight, undefined);
+    assert.deepEqual(markers, [2, 3, 2.0015]);
+});
 
 test('la recherche textuelle rend obsolète le recentrage encore en attente du GPS', async (t) => {
     const app = await setupBackgroundWatch(t, { deferRecenter: true });

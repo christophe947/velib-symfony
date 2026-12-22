@@ -3,12 +3,13 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 
-const [geolocation, tracking, planner, view, panel] = await Promise.all([
+const [geolocation, tracking, planner, view, panel, session] = await Promise.all([
     'location/geolocation.js',
     'location/userTracking.js',
     'navigation/routePlanner.js',
     'navigation/ui/routePlannerView.js',
     'navigation/stationPanel.js',
+    'navigation/navigationSession.js',
 ].map((path) => readFile(new URL(`../assets/maplibre/${path}`, import.meta.url), 'utf8')));
 
 function fromPanel(start, end) {
@@ -19,10 +20,14 @@ function fromPanel(start, end) {
 }
 
 const source = [
-    geolocation,
+    geolocation.slice(0, geolocation.indexOf('export function showUserMarker(')),
+    geolocation.slice(geolocation.indexOf('export function requestUserPosition(')),
     tracking,
     view,
     planner,
+    session,
+    fromPanel('function isNavigationStarted(', 'function getMultimodalJourneyState('),
+    fromPanel('function getSessionGpsPositions(', 'function isValidRouteCoordinates('),
     fromPanel('function isValidRoutePlace(', 'function isValidPlannerRoute('),
     fromPanel('function cancelPlannerCalculation(', 'async function restoreNavigationCamera('),
     fromPanel('async function calculatePlannerRoute(', 'async function startPlannerNavigation('),
@@ -48,6 +53,7 @@ function setup({ pedestrianDuration = 600, multimodalDuration = 300, walk, getAd
     const requests = [];
     const routes = [];
     const presentations = [];
+    const markerPositions = [];
     const originInput = input();
     const destinationInput = input();
     const suggestions = { hidden: true };
@@ -66,17 +72,39 @@ function setup({ pedestrianDuration = 600, multimodalDuration = 300, walk, getAd
     const noop = () => {};
     let now = initialTime;
     let onBackgroundFix;
+    let onNavigationFix;
     const api = runInNewContext(`${source}
+        const navigationSession = new NavigationSession({
+            navigationEngine: {
+                setNavigationRoute: noop, updateNavigationProgress: noop,
+                stopNavigationProcessing: noop, getNavigationMode: () => 'bicycle',
+                beginRouteReplacement: noop, cancelRouteReplacement: noop, commitRouteReplacement: noop,
+            },
+            gps,
+            mapEffects: {
+                drawNavigationRoute: noop, clearPlannerRoutePreview: noop, clearNavigation: noop,
+                showUserPosition: noop, setUserFollowing: noop,
+                startBackgroundTracking: noop, stopBackgroundTracking: noop,
+                setNavigationActive: noop, setNavigationMode: noop, showNavigationDestination: noop,
+            },
+            compass: { activate: noop, stop: noop, reactivateIfEligible: noop },
+            wakeLock: { start: noop, stop: noop },
+        });
         const routePlannerController = createRoutePlannerController(plannerElement, {
-            getAdditionalGpsPositions,
+            getAdditionalGpsPositions: getAdditionalGpsPositions ?? getSessionGpsPositions,
             onChange: (selections) => handleRoutePlannerStateChange(selections, {}),
         });
-        ({ routePlannerController, calculatePlannerRoute, start, getPreview: () => routePreviewData });
+        ({ routePlannerController, navigationSession, calculatePlannerRoute, start, getPreview: () => routePreviewData });
     `, {
         AbortController, setTimeout: queueMicrotask, clearTimeout,
         Date: { now: () => now },
         document: new EventTarget(),
-        getAdditionalGpsPositions,
+        getAdditionalGpsPositions, noop,
+        gps: {
+            requestPosition: () => assert.fail('Le guidage utilise son watch'),
+            startWatchingPosition(listener) { onNavigationFix = listener; return 1; },
+            clearWatch: noop,
+        },
         console: { warn() {}, error() {} },
         navigator: {
             geolocation: {
@@ -102,7 +130,7 @@ function setup({ pedestrianDuration = 600, multimodalDuration = 300, walk, getAd
         multimodalNavigationMessageIsError: false,
         isPlannerRouteOutdated: false,
         paneController: null,
-        rememberUserGpsPosition: noop,
+        showUserMarker: (_, position) => markerPositions.push(position),
         setPlannerCalculationMessage: noop,
         setPlannerPreviewMessage: noop,
         renderPlannerPreview: noop,
@@ -134,7 +162,14 @@ function setup({ pedestrianDuration = 600, multimodalDuration = 300, walk, getAd
     });
 
     return {
-        requests, suggestions, routes, presentations,
+        requests, suggestions, routes, presentations, markerPositions,
+        async startNavigation(position) {
+            assert.equal(await api.navigationSession.start({
+                route: { segments: [{ mode: 'bicycle', geometry: [[2.35, 48.86], [2.37, 48.87]], destination }] },
+            }), true);
+            onNavigationFix(position);
+        },
+        navigationSession: api.navigationSession,
         calculateButton: controls['.route-planner-calculate'],
         getOrigin: () => api.routePlannerController.getSelections().origin,
         getDestination: () => api.routePlannerController.getSelections().destination,
@@ -192,6 +227,8 @@ for (const [type, initialAge] of [['pedestrian', 10_000], ['multimodal', 0]]) {
         assert.equal(origin.label, 'Ma position actuelle');
         assert.equal(origin.timestamp, fix.timestamp);
         assert.equal(origin.accuracy, fix.coords.accuracy);
+        assert.equal(app.navigationSession.getLastKnownPosition(), origin);
+        assert.deepEqual(app.markerPositions, [origin]);
 
         app.advanceClock(11_000);
         app.backgroundFix({ ...cachedFix(), timestamp: initialTime + 11_000 });
@@ -204,6 +241,28 @@ for (const [type, initialAge] of [['pedestrian', 10_000], ['multimodal', 0]]) {
         }
         assert.equal(app.getPreview().type, type);
         assert.equal(app.presentations.length, 1);
+    });
+}
+
+for (const startDuringRequest of [false, true]) {
+    test(`Ma position actuelle préserve le guidage quand il démarre ${startDuringRequest ? 'pendant' : 'avant'} la demande GPS`, async () => {
+        const app = setup();
+        const rawFix = { latitude: 48.86, longitude: 2.36, timestamp: initialTime - 750, accuracy: startDuringRequest ? 5 : 80 };
+        if (!startDuringRequest) await app.startNavigation(rawFix);
+        app.selectGps();
+        assert.equal(app.requests.length, 1);
+        if (startDuringRequest) await app.startNavigation(rawFix);
+        const selectedFix = cachedFix();
+        app.requests[0].resolve(selectedFix);
+        await flush();
+
+        const origin = app.getOrigin();
+        assert.equal(origin.type, 'current-location');
+        assert.equal(origin.longitude, selectedFix.coords.longitude);
+        assert.equal(origin.timestamp, selectedFix.timestamp);
+        assert.equal(app.navigationSession.getLastKnownPosition(), rawFix);
+        assert.equal(app.navigationSession.getLastReliablePosition(), startDuringRequest ? rawFix : null);
+        assert.deepEqual(app.markerPositions, []);
     });
 }
 
