@@ -1069,12 +1069,14 @@ test('confirms pickup before the first GPS fix, orients bicycle navigation and c
 
     onFix({ ...firstFix, longitude: 0.00122, timestamp: firstFix.timestamp + 2800 });
     let timestamp = performance.now();
-    for (let frame = 0; frame < 60 && frames.size; frame++) {
+    // Jusqu’à 1 500 ms à 60 Hz pour la convergence du lissage vélo à 250 ms.
+    for (let frame = 0; frame < 90 && frames.size; frame++) {
         const pending = [...frames.values()];
         frames.clear();
         timestamp += 1000 / 60;
         pending.forEach((callback) => callback(timestamp));
     }
+    assert.equal(frames.size, 0);
     assert.ok(Math.abs(map.getBearing() - marker.rotation) <= 0.5);
     assert.equal(reports.length, 0);
     assert.ok(calls.setLngLat > 1);

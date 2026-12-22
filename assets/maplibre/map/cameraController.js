@@ -39,6 +39,7 @@ export function createCameraController(
     const MIN_HEADING_SPEED = 0.8;
     const HEADING_SMOOTHING_FACTOR = 0.6;
     const NAVIGATION_BEARING_SMOOTHING_MS = 90;
+    const BICYCLE_BEARING_SMOOTHING_MS = 250;
     const NAVIGATION_CENTER_TOLERANCE_METERS = 0.5;
     const NAVIGATION_BEARING_TOLERANCE_DEGREES = 0.5;
     const MAX_NAVIGATION_FRAME_DELTA_MS = 64;
@@ -526,8 +527,10 @@ export function createCameraController(
             const update = getCameraUpdate(isInterpolatingBicyclePosition);
             if (update) {
                 const { center, currentBearing, bearingDifference } = update;
-                const bearingAlpha =
-                    1 - Math.exp(-frameDelta / NAVIGATION_BEARING_SMOOTHING_MS);
+                const smoothingDuration = navigationMode === 'bicycle'
+                    ? BICYCLE_BEARING_SMOOTHING_MS
+                    : NAVIGATION_BEARING_SMOOTHING_MS;
+                const bearingAlpha = 1 - Math.exp(-frameDelta / smoothingDuration);
                 const bearing = Math.abs(bearingDifference) <= NAVIGATION_BEARING_TOLERANCE_DEGREES
                     ? currentBearing
                     : ((currentBearing + bearingDifference * bearingAlpha) % 360 + 360) % 360;

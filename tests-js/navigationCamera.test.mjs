@@ -649,8 +649,7 @@ for (const startIn3D of [false, true]) {
         });
         camera.beginNavigationPositionTracking(initialFix, 'bicycle');
 
-        const secondsToRun = startIn3D ? 2 : 1;
-        for (let second = 1; second <= secondsToRun; second++) {
+        for (let second = 1; second <= 2; second++) {
             frames.step(second * 1_000);
             const nextFix = fixAt(second, second === 2 ? 180 : 90);
             assert.equal(camera.updateNavigationVisualPosition(nextFix, nextFix), true);
@@ -664,9 +663,83 @@ for (const startIn3D of [false, true]) {
                 assert.ok(stepMeters > 0 && stepMeters < 0.1);
             }
         }
-        if (startIn3D) assert.ok(map.getBearing() > 90);
+        assert.ok(camera.getNavigationOrientationHeading() > 90);
+        if (startIn3D) {
+            assert.ok(map.getBearing() > 90);
+        } else {
+            assert.ok(map.jumps.every(({ bearing }) => bearing === 90));
+            assert.equal(frames.pending, 0);
+        }
     });
 }
+
+function measureBicycleTurn(t, headings, framesPerFix) {
+    const frames = mockAnimationFrames(t);
+    const { map, camera } = setup({ startIn3D: true });
+    const initialFix = { ...fix(Date.now() - 6_000), heading: headings[0] };
+    map.bearing = initialFix.heading;
+    camera.beginNavigationPositionTracking(initialFix, 'bicycle');
+
+    const samples = [map.getBearing()];
+    let keepsTurningAtNextFix = false;
+    for (let frame = 0; frame <= (headings.length - 1) * framesPerFix + 120; frame++) {
+        const time = frame * 1_000 / 60;
+        frames.step(time);
+        samples.push(map.getBearing());
+        const fixIndex = frame / framesPerFix;
+        if (Number.isInteger(fixIndex) && fixIndex > 0 && fixIndex < headings.length) {
+            keepsTurningAtNextFix ||= frames.pending === 1;
+            const nextFix = { ...initialFix, timestamp: initialFix.timestamp + time, heading: headings[fixIndex] };
+            assert.equal(camera.updateNavigationVisualPosition(nextFix, nextFix), true);
+        }
+        assert.ok(frames.pending <= 1);
+    }
+
+    assert.equal(frames.pending, 0);
+    return { samples, target: camera.getNavigationOrientationHeading(), keepsTurningAtNextFix };
+}
+
+for (const [label, headings, framesPerFix, stepLimit] of [
+    ['progressif de 30° à 45°', [30, 35, 40, 45], 60, 0.5],
+    ['serré de 90°', [90, 120, 150, 180], 30, 2.5],
+]) {
+    test(`vélo 3D : le virage ${label} avance par petits pas et converge sans dépassement`, (t) => {
+        const { samples, target, keepsTurningAtNextFix } = measureBicycleTurn(t, headings, framesPerFix);
+        for (const [index, bearing] of samples.entries()) {
+            assert.ok(bearing <= target);
+            if (index === 0) continue;
+            const step = bearing - samples[index - 1];
+            assert.ok(step >= 0 && step < stepLimit, `Pas de rotation : ${step}°`);
+        }
+        assert.ok(target - samples.at(-1) <= 0.5);
+        if (framesPerFix === 30) assert.ok(keepsTurningAtNextFix);
+    });
+}
+
+for (const [from, to, direction] of [[359, 1, 1], [1, 359, -1]]) {
+    test(`vélo 3D : la rotation de ${from}° à ${to}° suit le chemin court`, (t) => {
+        const { samples } = measureBicycleTurn(t, [from, to, to, to, to], 15);
+        let traveled = 0;
+        for (let i = 1; i < samples.length; i++) {
+            let step = samples[i] - samples[i - 1];
+            if (step < -180) step += 360;
+            if (step > 180) step -= 360;
+            assert.ok(step * direction >= 0 && Math.abs(step) < 0.15);
+            traveled += step * direction;
+        }
+        assert.ok(traveled > 1 && traveled <= 2);
+    });
+}
+
+test('piéton 3D : la caméra répond toujours rapidement à la boussole', (t) => {
+    const frames = mockAnimationFrames(t);
+    const { map, camera } = setup({ startIn3D: true });
+    camera.beginNavigationPositionTracking(fix(), 'pedestrian');
+
+    assert.equal(camera.updateFromCompass({ timestamp: Date.now(), compassHeading: 180 }), true);
+    for (let i = 1; i <= 18; i++) frames.step(i * 1_000 / 60);
+    assert.ok(map.getBearing() > 141);
+});
 
 test('la translation piétonne attend un déplacement supérieur à 0,5 m', (t) => {
     const frames = mockAnimationFrames(t);
