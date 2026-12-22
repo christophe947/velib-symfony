@@ -13,6 +13,7 @@ import {
     setUserMarkerNavigationMode,
     showUserMarkerDirection,
     requestUserPosition,
+    getUserPositionErrorMessage,
 } from './location/geolocation.js';
 import * as userTracking from './location/userTracking.js';
 import {
@@ -55,6 +56,8 @@ export {
 
 let isNavigationActive = false;
 let bicycleDiagnostics;
+
+const RECENTER_POSITION_POLICY = { maximumAge: 10_000, maximumAccuracy: 50 };
 
 let viewModeControl = null;
 
@@ -229,11 +232,26 @@ class RecenterControl {
 
             try {
                 const activateCompassAfterMove = prepareBackgroundCompass(map, camera.isIn3D());
-                const userPosition = await requestUserPosition();
+                let position = isNavigationActive
+                    ? await requestUserPosition()
+                    : (await userTracking.getRecentUserPosition(RECENTER_POSITION_POLICY)).position;
                 if (!isCurrent()) return;
 
-                if (!isNavigationActive) showUserMarker(map, userPosition);
-                const movement = recenterOnUser(map, userPosition, { voluntary: true });
+                let preserveInterpolation = false;
+                if (!isNavigationActive) {
+                    // Un fix déjà accepté peut être en cours d’interpolation ou provenir d’une écriture ponctuelle.
+                    const latest = camera.getLastGpsPosition();
+                    if (latest && (!position || latest.timestamp >= position.timestamp)) {
+                        position = latest;
+                        preserveInterpolation = true;
+                    }
+                    if (!userTracking.isUsableGpsPosition(position, RECENTER_POSITION_POLICY)) {
+                        alert('La position GPS n’est pas assez récente ou précise. Réessaie.');
+                        return;
+                    }
+                    if (!preserveInterpolation) showUserMarker(map, position);
+                }
+                const movement = recenterOnUser(map, position, { voluntary: true, preserveInterpolation });
                 activateCompassAfterMove?.(movement);
                 startBackgroundUserTracking(map);
             } catch (error) {
@@ -243,9 +261,9 @@ class RecenterControl {
                     error,
                 );
 
-                alert(
-                    'Impossible de te localiser. Vérifie que la géolocalisation est autorisée.',
-                );
+                alert(isNavigationActive
+                    ? 'Impossible de te localiser. Vérifie que la géolocalisation est autorisée.'
+                    : getUserPositionErrorMessage(error));
             } finally {
                 this.button.disabled = false;
             }

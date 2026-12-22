@@ -36,10 +36,6 @@ const restoreCameraSource = panelSource.match(
 const mapSource = await readFile(new URL('../assets/maplibre/map.js', import.meta.url), 'utf8');
 const searchSource = await readFile(new URL('../assets/maplibre/search/search.js', import.meta.url), 'utf8');
 const geolocationSource = await readFile(new URL('../assets/maplibre/location/geolocation.js', import.meta.url), 'utf8');
-const maplibreUrl = new URL('../public/maplibre-assets/maplibre-gl.mjs', import.meta.url).href;
-const { isValidGpsPosition } = await import(
-    `data:text/javascript;base64,${Buffer.from(geolocationSource.replace('/maplibre-assets/maplibre-gl.mjs', maplibreUrl)).toString('base64')}`
-);
 const recenterControlSource = mapSource.match(/class RecenterControl \{[^]*?\r?\n\}/)[0];
 
 const position = { longitude: 2, latitude: 48 };
@@ -1240,21 +1236,39 @@ test('fond : la bascule 2D/3D laisse le marqueur avancer et diffère la caméra 
     assert.equal(frames.pending, 0);
 });
 
-async function setupBackgroundWatch(t, { deferRecenter = false } = {}) {
+async function setupBackgroundWatch(t, { deferRecenter = false, captureAlerts = false } = {}) {
     const frames = mockAnimationFrames(t);
     const watches = [];
     const cleared = [];
     const markers = [];
     const controls = [];
     const gps = [];
+    const alerts = [];
     const stationListeners = new Set();
     const document = new EventTarget();
     const noop = () => {};
+    const time = Date.now() - 3_000;
+    const recenterFix = { ...fix(time + 500), longitude: 6 };
+    const { requestUserPosition, isValidGpsPosition, getUserPositionErrorMessage } = runInNewContext(
+        geolocationSource.replace(/^import .*$/m, '').replace(/^export /gm, '') +
+        '\n({ requestUserPosition, isValidGpsPosition, getUserPositionErrorMessage })',
+        { navigator: { geolocation: {
+            getCurrentPosition(resolve, reject, options) {
+                const request = {
+                    options, reject,
+                    resolve: (position = recenterFix) => resolve({ coords: position, timestamp: position.timestamp }),
+                };
+                gps.push(request);
+                if (!deferRecenter) request.resolve();
+            },
+        } } },
+    );
     const trackingSource = await readFile(new URL('../assets/maplibre/location/userTracking.js', import.meta.url), 'utf8');
     const userTracking = runInNewContext(
-        trackingSource.replace(/^import .*$/m, '').replace(/^export /gm, '') + '\n({ start, stop })',
+        trackingSource.replace(/^import .*$/m, '').replace(/^export /gm, '') +
+        '\n({ start, stop, getRecentUserPosition, isUsableGpsPosition })',
         {
-            isValidGpsPosition,
+            Date, isValidGpsPosition, requestUserPosition,
             startWatchingPosition(position, error) {
                 watches.push({ position, error });
                 return 0; // Même identifiant après chaque redémarrage.
@@ -1262,8 +1276,6 @@ async function setupBackgroundWatch(t, { deferRecenter = false } = {}) {
             navigator: { geolocation: { clearWatch: (id) => cleared.push(id) } },
         },
     );
-    const time = Date.now() - 3_000;
-    const recenterFix = { ...fix(time + 500), longitude: 6 };
     const api = runInNewContext(
         mapSource.slice(mapSource.indexOf('let isNavigationActive')).replace(/^export /gm, '') +
         '\n({ createMap, startBackgroundUserTracking, stopBackgroundUserTracking, showUserMarker,' +
@@ -1290,8 +1302,11 @@ async function setupBackgroundWatch(t, { deferRecenter = false } = {}) {
             showUserMarkerDirection: noop, hideUserMarkerCompass: noop, setUserMarkerNavigationMode: noop,
             stopCompass: noop, getCompassRequestId: noop, canReactivateCompass: () => false,
             requestCompassPermission: async () => {},
-            requestUserPosition,
-            alert: () => assert.fail('Message GPS obsolète'),
+            requestUserPosition, getUserPositionErrorMessage,
+            alert(message) {
+                if (!captureAlerts) assert.fail(message);
+                alerts.push(message);
+            },
         },
     );
     const { map, styleReady } = api.createMap();
@@ -1299,21 +1314,162 @@ async function setupBackgroundWatch(t, { deferRecenter = false } = {}) {
     await styleReady;
     api.startBackgroundUserTracking(map);
     watches[0].position(fix(time));
-    watches[0].position({ ...fix(time + 100), longitude: 4 });
+    // Ce fix alimente le marqueur mais laisse les tests du repli GPS piloter sa réponse.
+    watches[0].position({ ...fix(time + 100), longitude: 4, accuracy: 51 });
     frames.step(225);
     assert.deepEqual(markers, [2, 3]);
-    function requestUserPosition() {
-        return deferRecenter
-            ? new Promise((resolve, reject) => gps.push({ resolve: (position = recenterFix) => resolve(position), reject }))
-            : Promise.resolve(recenterFix);
-    }
     return {
-        api, map, frames, time, watches, cleared, markers, gps, document, requestUserPosition,
+        api, map, frames, time, watches, cleared, markers, gps, alerts, document, userTracking, requestUserPosition,
         camera: controls[0].cameraController,
         button: controls[1].button,
         recenter: () => controls[1].button.click(),
         selectStation: (station) => stationListeners.forEach((listener) => listener(station)),
     };
+}
+
+test('recentrage de fond : réutilise un fix de 500 ms et conserve l’interpolation', async (t) => {
+    const { recenter, map, frames, gps, markers, watches } = await setupBackgroundWatch(t);
+    const point = { ...fix(Date.now() - 500), longitude: 7 };
+    watches[0].position(point);
+
+    await recenter();
+    assert.deepEqual(map.moves.at(-1).center, [7, 48]);
+    assert.equal(gps.length, 0);
+    assert.deepEqual(markers, [2, 3]);
+    frames.step(450);
+    assert.equal(markers.at(-1), 5);
+    map.endMovement();
+    frames.step(675);
+    assert.deepEqual(map.center, [7, 48]);
+    assert.equal(markers.at(-1), 7);
+    assert.equal(frames.pending, 0);
+});
+
+test('recentrage de fond : une ancienne cible visuelle et un GPS plus ancien ne déplacent pas la carte', async (t) => {
+    const { recenter, map, frames, time, gps, markers, camera, button, alerts } =
+        await setupBackgroundWatch(t, { deferRecenter: true, captureAlerts: true });
+    frames.step(450);
+    t.mock.method(Date, 'now', () => time + 183_100);
+
+    const action = recenter();
+    gps[0].resolve({ ...fix(time - 500), longitude: 8 });
+    await action;
+    assert.deepEqual(map.moves, []);
+    assert.deepEqual(markers, [2, 3, 4]);
+    assert.equal(camera.isFollowing(), false);
+    assert.equal(button.disabled, false);
+    assert.match(alerts[0], /récente ou précise/);
+});
+
+for (const [speed, accuracy, expectedMs, label] of [
+    [25 / 3.6, 5, 720, '25 km/h'],
+    [40 / 3.6, 5, 500, '40 km/h'],
+    [25 / 3.6, 26, 2_000, '25 km/h, imprécise'],
+    [0, 5, 2_000, 'nulle'],
+    [null, 5, 2_000, 'inconnue'],
+    [undefined, 5, 2_000, 'absente'],
+    [NaN, 5, 2_000, 'invalide'],
+]) {
+    test(`recentrage de fond : vitesse ponctuelle ${label}`, async (t) => {
+        const { recenter, map, gps, time, camera } = await setupBackgroundWatch(t, { deferRecenter: true });
+        const action = recenter();
+        gps[0].resolve({ ...fix(time + 500), longitude: 2.3, speed, accuracy });
+        await action;
+        assert.equal(camera.getLastGpsPosition().speed, speed);
+        assert.equal(map.movement.method, 'flyTo');
+        assert.equal(map.movement.options.duration, expectedMs);
+    });
+}
+
+for (const [age, accuracy, reuse] of [[10_000, 50, true], [10_001, 50, false], [500, 50.01, false]]) {
+    test(`recentrage de fond : fix du watch âgé de ${age} ms, précision ${accuracy} m`, async (t) => {
+        const { api, recenter, map, gps, watches, time, button } = await setupBackgroundWatch(t, { deferRecenter: true });
+        const now = time + 3_000;
+        t.mock.method(Date, 'now', () => now);
+        api.stopBackgroundUserTracking();
+        api.startBackgroundUserTracking(map);
+        watches.at(-1).position({ ...fix(now - age), longitude: 7, accuracy });
+
+        const action = recenter();
+        if (!reuse) {
+            assert.deepEqual({ ...gps[0].options }, {
+                enableHighAccuracy: true, timeout: 10_000, maximumAge: 10_000,
+            });
+            gps[0].resolve({ ...fix(now), longitude: 8 });
+        }
+        await action;
+        assert.equal(gps.length, reuse ? 0 : 1);
+        assert.deepEqual(map.moves.at(-1).center, [reuse ? 7 : 8, 48]);
+        assert.equal(button.disabled, false);
+    });
+}
+
+for (const offset of [-1, 0, 1]) {
+    test(`recentrage de fond : fix ponctuel reçu à ${offset} ms du fix du watch`, async (t) => {
+        const { recenter, map, gps, time, watches, markers, frames } =
+            await setupBackgroundWatch(t, { deferRecenter: true });
+        const action = recenter();
+        const watched = { ...fix(time + 500), longitude: 7 };
+        watches[0].position(watched);
+        gps[0].resolve({ ...watched, timestamp: watched.timestamp + offset, longitude: 8 });
+        await action;
+        assert.equal(gps.length, 1);
+        assert.deepEqual(map.moves.at(-1).center, [offset <= 0 ? 7 : 8, 48]);
+        assert.deepEqual(markers, offset <= 0 ? [2, 3] : [2, 3, 8]);
+        assert.equal(frames.pending, offset <= 0 ? 1 : 0);
+    });
+}
+
+test('recentrage de fond : conserve un fix ponctuel déjà affiché qui dépasse le watch', async (t) => {
+    const { api, recenter, map, gps, time, watches, markers, frames } = await setupBackgroundWatch(t);
+    api.showUserMarker(map, { ...fix(time + 600), longitude: 8 });
+    watches[0].position({ ...fix(time + 500), longitude: 7 });
+
+    await recenter();
+    assert.equal(gps.length, 0);
+    assert.deepEqual(map.moves.at(-1).center, [8, 48]);
+    assert.deepEqual(markers, [2, 3, 8]);
+    map.endMovement();
+    frames.step(675);
+    assert.equal(frames.pending, 0);
+});
+
+test('recentrage de fond : un fix affiché plus récent mais inadmissible ne sert pas au cadrage', async (t) => {
+    const { api, recenter, map, gps, time, alerts, watches, camera, markers } =
+        await setupBackgroundWatch(t, { captureAlerts: true });
+    api.showUserMarker(map, { ...fix(time + 600), longitude: 8, accuracy: 51 });
+    watches[0].position({ ...fix(time + 500), longitude: 7 });
+
+    await recenter();
+    assert.equal(gps.length, 0);
+    assert.deepEqual(map.moves, []);
+    assert.deepEqual(markers, [2, 3, 8]);
+    assert.equal(camera.isFollowing(), false);
+    assert.match(alerts[0], /récente ou précise/);
+});
+
+for (const [code, watchFix, expectedError] of [
+    [3, true, null], [2, true, null], [3, false, /expiré/], [1, true, /refusée/],
+]) {
+    test(`recentrage de fond : erreur GPS ${code} avec ${watchFix ? 'un' : 'aucun'} nouveau fix du watch`, async (t) => {
+        const { recenter, map, gps, time, watches, alerts, camera, markers, button } =
+            await setupBackgroundWatch(t, { deferRecenter: true, captureAlerts: true });
+        const action = recenter();
+        if (watchFix) watches[0].position({ ...fix(time + 500), longitude: 7 });
+        gps[0].reject({ code });
+        await action;
+        assert.equal(gps.length, 1);
+        assert.equal(button.disabled, false);
+        assert.equal(camera.isFollowing(), !expectedError);
+        assert.deepEqual(markers, [2, 3]);
+        if (expectedError) {
+            assert.match(alerts[0], expectedError);
+            assert.deepEqual(map.moves, []);
+        } else {
+            assert.deepEqual(alerts, []);
+            assert.deepEqual(map.moves.at(-1).center, [7, 48]);
+        }
+    });
 }
 
 test('le bouton recentre sans mouvement au bon zoom, puis corrige le zoom seul', async (t) => {
@@ -1590,7 +1746,7 @@ for (const context of ['geste', 'station', 'navigation', 'navigation arrêtée']
 }
 
 async function setupSearch(app) {
-    const { api, map, document, requestUserPosition } = app;
+    const { api, map, document, userTracking } = app;
     const input = new EventTarget();
     const locationButton = new EventTarget();
     const results = Object.assign(new EventTarget(), { style: {} });
@@ -1604,11 +1760,10 @@ async function setupSearch(app) {
         if (eventData?.cameraTransition) flyTo(options, eventData);
         else map.flight = options;
     };
-    const searchBody = searchSource.slice(searchSource.indexOf('const NEARBY_POSITION_MAX_AGE_MS'));
+    const searchBody = searchSource.slice(searchSource.indexOf('const NEARBY_POSITION_POLICY'));
     const initSearch = runInNewContext(`${searchBody.replace('export async function', 'async function')}\ninitSearch`, {
-        ...api, document, window: {}, Event, clearTimeout, setTimeout, requestUserPosition,
-        isValidGpsPosition,
-        getLastBackgroundPosition: () => null,
+        ...api, document, window: {}, Event, clearTimeout, setTimeout,
+        getRecentUserPosition: userTracking.getRecentUserPosition,
         Fuse: class {},
         subscribeToDisplayMode() {},
         subscribeToSelectedStation() {},

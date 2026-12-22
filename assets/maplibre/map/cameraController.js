@@ -387,6 +387,7 @@ export function createCameraController(
         followBackgroundTarget = false;
         cancelVisualFrames();
         resetVisualPosition(position);
+        lastGpsPosition = position;
         lastVisualGpsTimestamp = position.timestamp;
         requestVisualFrame();
         return true;
@@ -401,6 +402,7 @@ export function createCameraController(
             return;
         }
 
+        lastGpsPosition = position;
         lastVisualGpsTimestamp = position.timestamp;
         if (isFollowingUser) {
             pendingUserPosition = position;
@@ -631,6 +633,7 @@ export function createCameraController(
         lastStableHeading = null;
 
         resetVisualPosition();
+        lastGpsPosition = null;
         lastVisualGpsTimestamp = null;
         navigationOrientationHeading = null;
         navigationMode = null;
@@ -682,7 +685,7 @@ export function createCameraController(
         { preserveInterpolation = false, voluntary = false } = {},
     ) {
         const background = shouldUseGpsHeading();
-        const useBackgroundTarget = background && !canSyncBackgroundPosition(position);
+        if (background && !canSyncBackgroundPosition(position)) return;
         const useCurrentNavigationPosition = !background && (
             !isFreshNavigationPosition(position) ||
             (lastVisualGpsTimestamp !== null && (
@@ -693,15 +696,11 @@ export function createCameraController(
         );
 
         let target = displayedPosition ?? position;
-        if (useBackgroundTarget) {
-            // Le watch a pu dépasser la réponse GPS ponctuelle pendant le recentrage.
-            position = visualTargetPosition ?? visualPosition;
-            target = position;
-        } else if (useCurrentNavigationPosition) {
+        if (useCurrentNavigationPosition) {
             if (!isFreshNavigationPosition(lastGpsPosition)) return;
             // Recentrer sur le marqueur affiché, puis laisser l’interpolation se poursuivre.
             target = visualPosition ?? lastGpsPosition;
-        } else if (preserveInterpolation) {
+        } else if (preserveInterpolation && !background) {
             // Le marqueur peut déjà interpoler un fix reçu pendant la bascule 3D.
             target = visualPosition ?? target;
         }
@@ -711,8 +710,8 @@ export function createCameraController(
         isInitialRecenterPending = false;
         if (!keepInterpolation) {
             bicycleDiagnostics?.resetInterpolation();
-            lastGpsPosition = position;
             if (!background) {
+                lastGpsPosition = position;
                 resetVisualPosition(target);
                 lastVisualGpsTimestamp = position.timestamp;
                 onVisualPositionFrame(visualPosition);
@@ -724,7 +723,7 @@ export function createCameraController(
         isCameraInteractionActive = false;
 
         setFollowing(true);
-        if (!useBackgroundTarget && !keepInterpolation) cancelVisualFrames();
+        if (!keepInterpolation) cancelVisualFrames();
 
         const options = {
             center: [target.longitude, target.latitude],
@@ -880,7 +879,6 @@ export function createCameraController(
     function clearPendingPosition() {
         pendingUserPosition = null;
         followBackgroundTarget = false;
-        lastGpsPosition = null;
         resetNavigationVisualPosition();
     }
 
@@ -902,6 +900,7 @@ export function createCameraController(
         invalidateInteraction,
         canUseCompass,
         getNavigationOrientationHeading,
+        getLastGpsPosition: () => lastGpsPosition,
         updateFromCompass,
         beginNavigationPositionTracking,
         setNavigationMode,

@@ -238,6 +238,7 @@ async function createBackgroundCompassHarness(t) {
             this.stop();
         }
     }
+    const requestUserPosition = () => new Promise((resolve) => gps.push(() => resolve(position)));
     const api = runInNewContext(
         fromSource(mapSource, 'let isNavigationActive').replace(/^export /gm, '') +
         '\n({ createMap, activateCompass, reactivateCompassIfEligible, setNavigationActive, clearNavigationMap, setUserFollowing })',
@@ -250,8 +251,13 @@ async function createBackgroundCompassHarness(t) {
                     addEventListener(type, handler) { this[type] = handler; },
                 }),
             },
-            requestUserPosition: () => new Promise((resolve) => gps.push(() => resolve(position))),
-            userTracking: { start: noop, stop: noop }, updateUserMarker: noop,
+            requestUserPosition,
+            userTracking: {
+                start: noop, stop: noop,
+                getRecentUserPosition: async () => ({ position: await requestUserPosition() }),
+                isUsableGpsPosition: () => true,
+            },
+            updateUserMarker: noop,
             subscribeToSelectedStation: () => noop,
             showUserMarkerDirection: noop, showUserMarkerCompass: (_, heading) => readings.push(heading),
             hideUserMarkerCompass: noop, setUserMarkerNavigationMode: noop, clearRouteLayer: noop,

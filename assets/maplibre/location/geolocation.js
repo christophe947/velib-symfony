@@ -195,6 +195,7 @@ export function requestUserPosition({ maximumAge = 60000 } = {}) {
                     latitude: position.coords.latitude,
                     longitude: position.coords.longitude,
                     accuracy: position.coords.accuracy,
+                    speed: position.coords.speed,
                     timestamp: position.timestamp,
                 };
 

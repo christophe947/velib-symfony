@@ -26,19 +26,9 @@ import {
 } from './locationSearch.js';
 import { geocodeCandidates } from './geocoding.js';
 import { findNearbyStations } from './nearbyStations.js';
-import { isValidGpsPosition, requestUserPosition } from '../location/geolocation.js';
-import { getLastBackgroundPosition } from '../location/userTracking.js';
+import { getRecentUserPosition } from '../location/userTracking.js';
 
-const NEARBY_POSITION_MAX_AGE_MS = 5_000;
-const NEARBY_POSITION_MAX_ACCURACY_METERS = 50;
-
-function usableNearbyPosition(position, now) {
-    return isValidGpsPosition(position, now) &&
-        now - position.timestamp <= NEARBY_POSITION_MAX_AGE_MS &&
-        Number.isFinite(position.accuracy) && position.accuracy >= 0 &&
-        position.accuracy <= NEARBY_POSITION_MAX_ACCURACY_METERS
-        ? position : null;
-}
+const NEARBY_POSITION_POLICY = { maximumAge: 5_000, maximumAccuracy: 50 };
 
 export async function initSearch(map) {
     const input = document.getElementById('map-search-input');
@@ -451,27 +441,8 @@ export async function initSearch(map) {
         results.style.display = 'block';
 
         try {
-            let watchedPosition = usableNearbyPosition(getLastBackgroundPosition(), Date.now());
-            let position = watchedPosition;
-            if (!position) {
-                let requestedPosition;
-                let acquisitionError;
-                try {
-                    requestedPosition = await requestUserPosition({ maximumAge: NEARBY_POSITION_MAX_AGE_MS });
-                } catch (error) {
-                    if (error?.code !== 2 && error?.code !== 3) throw error;
-                    acquisitionError = error;
-                }
-                if (version !== searchVersion) return;
-
-                const now = Date.now();
-                watchedPosition = usableNearbyPosition(getLastBackgroundPosition(), now);
-                position = usableNearbyPosition(requestedPosition, now);
-                if (watchedPosition && (!position || watchedPosition.timestamp >= position.timestamp)) {
-                    position = watchedPosition;
-                }
-                if (!position && acquisitionError) throw acquisitionError;
-            }
+            const { position, fromWatch } = await getRecentUserPosition(NEARBY_POSITION_POLICY);
+            if (version !== searchVersion) return;
             if (!position) {
                 results.innerHTML = `
                     <div class="search-results-section-title">La position GPS n’est pas assez récente ou précise. Réessaie.</div>
@@ -483,7 +454,7 @@ export async function initSearch(map) {
             if (interactionId === getCameraInteractionId()) {
                 setUserFollowing(false);
                 map.flyTo({ center: [longitude, latitude], zoom: 15 });
-                if (position !== watchedPosition) showUserMarker(map, position);
+                if (!fromWatch) showUserMarker(map, position);
             }
 
             const nearbyStations = findNearbyStations(latitude, longitude, stations, 8, 3000);
