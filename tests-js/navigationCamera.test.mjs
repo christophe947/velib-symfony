@@ -74,23 +74,38 @@ function mockAnimationFrames(t) {
 
 class MapDouble extends EventEmitter {
     pitch = 0;
+    zoom = 13;
     bearing = 90;
     center = [position.longitude, position.latitude];
     moves = [];
     jumps = [];
     movement = null;
-    canvas = { addEventListener() {}, ownerDocument: { addEventListener() {} } };
+    container = { clientWidth: 390, clientHeight: 844 };
+    canvas = { clientWidth: 390, clientHeight: 0, addEventListener() {}, ownerDocument: { addEventListener() {} } };
 
     getPitch() { return this.pitch; }
+    getZoom() { return this.zoom; }
     getBearing() { return this.bearing; }
     getCenter() { return LngLat.convert(this.center); }
+    getContainer() { return this.container; }
     getCanvasContainer() { return this.canvas; }
+    isMoving() { return this.movement !== null; }
+    project() { return { x: 195, y: 422 }; }
 
     easeTo(options, eventData = {}) {
+        this.startMovement('easeTo', options, eventData);
+    }
+
+    flyTo(options, eventData = {}) {
+        this.startMovement('flyTo', options, eventData);
+    }
+
+    startMovement(method, options, eventData) {
         this.stop();
         this.moves.push(options);
-        this.movement = { options, eventData };
+        this.movement = { method, options, eventData };
         this.emit('movestart', eventData);
+        if (this.reducedMotion && !options.essential) this.endMovement();
     }
 
     jumpTo(options, eventData) {
@@ -104,6 +119,7 @@ class MapDouble extends EventEmitter {
     endMovement(pitch = this.movement.options.pitch) {
         const { options } = this.movement;
         this.pitch = pitch;
+        if (options.zoom !== undefined) this.zoom = options.zoom;
         if (options.center) this.center = options.center;
         if (options.bearing !== undefined) this.bearing = options.bearing;
         this.emit('pitch');
@@ -555,7 +571,7 @@ test('le bouton de recentrage reprend volontairement le suivi après un geste', 
         requestUserPosition: async () => position,
         getCameraController: () => camera, prepareBackgroundCompass: () => undefined,
         isNavigationActive: true, startBackgroundUserTracking() {},
-        recenterOnUser: (_, fix) => camera.recenter(fix),
+        recenterOnUser: (_, fix, options) => camera.recenter(fix, undefined, options),
     });
     const control = new RecenterControl();
     control.onAdd(map);
@@ -564,6 +580,8 @@ test('le bouton de recentrage reprend volontairement le suivi après un geste', 
     assert.equal(camera.isFollowing(), true);
     assert.equal(map.moves.length, 1);
     assert.equal(map.moves[0].zoom, 17.5);
+    assert.equal(map.moves[0].duration, 500);
+    assert.equal(map.movement.method, 'easeTo');
     map.endMovement();
 });
 
@@ -1265,6 +1283,7 @@ async function setupBackgroundWatch(t, { deferRecenter = false } = {}) {
             updateUserMarker: (_, point) => markers.push(point.longitude),
             showUserMarkerDirection: noop, hideUserMarkerCompass: noop, setUserMarkerNavigationMode: noop,
             stopCompass: noop, getCompassRequestId: noop, canReactivateCompass: () => false,
+            requestCompassPermission: async () => {},
             requestUserPosition,
             alert: () => assert.fail('Message GPS obsolète'),
         },
@@ -1290,6 +1309,179 @@ async function setupBackgroundWatch(t, { deferRecenter = false } = {}) {
         selectStation: (station) => stationListeners.forEach((listener) => listener(station)),
     };
 }
+
+test('le bouton recentre sans mouvement au bon zoom, puis corrige le zoom seul', async (t) => {
+    const { recenter, map, frames, gps, time, camera, markers } =
+        await setupBackgroundWatch(t, { deferRecenter: true });
+    const atCenter = { ...fix(time + 500), heading: null };
+    map.zoom = 17;
+    const first = recenter();
+    gps[0].resolve(atCenter);
+    await first;
+    assert.equal(camera.isFollowing(), true);
+    assert.equal(markers.at(-1), atCenter.longitude);
+    assert.deepEqual(map.moves, []);
+    assert.equal(map.listenerCount('moveend'), 0);
+    assert.equal(frames.pending, 0);
+
+    map.zoom = 15;
+    const second = recenter();
+    gps[1].resolve(atCenter);
+    await second;
+    assert.equal(map.movement.method, 'easeTo');
+    assert.equal(map.movement.options.duration, 500);
+    map.endMovement();
+    assert.equal(map.getZoom(), 17);
+    assert.deepEqual(map.center, [atCenter.longitude, atCenter.latitude]);
+    assert.equal(map.listenerCount('moveend'), 0);
+});
+
+for (const [label, longitude, screenPoint, expected] of [
+    ['proche et visible', 2.00005, { x: 150, y: 200 }, 'easeTo'],
+    ['proche derrière le bord gauche', 2.00005, { x: -1, y: 200 }, 'flyTo'],
+    ['proche sous le bord inférieur', 2.00005, { x: 150, y: 845 }, 'flyTo'],
+    ['lointaine', 2.3, { x: 150, y: 200 }, 'flyTo'],
+]) {
+    test(`recentrage volontaire vers une cible ${label}`, async (t) => {
+        const { recenter, gps, time, map, frames } = await setupBackgroundWatch(t, { deferRecenter: true });
+        map.project = () => screenPoint;
+        const far = longitude > 2.1;
+        if (far) {
+            map.pitch = 55;
+            map.emit('pitch');
+        }
+        const point = { ...fix(time + 500), longitude, heading: null, speed: 0 };
+        const action = recenter();
+        gps[0].resolve(point);
+        await action;
+        const { method, options } = map.movement;
+        assert.equal(method, expected);
+        assert.equal(options.essential, false);
+        assert.equal(options.zoom, far ? 17.5 : 17);
+        assert.equal(options.pitch, far ? 55 : 0);
+        assert.equal(options.bearing, undefined);
+        assert.equal(options.padding, undefined);
+        assert.equal(options.maxDuration, undefined);
+        assert.ok(far ? options.duration === 2_000 : options.duration > 320 && options.duration < 1_000);
+        map.endMovement();
+        frames.step(2_250);
+        assert.deepEqual(map.center, [longitude, 48]);
+        assert.equal(map.getBearing(), 90);
+        assert.equal(map.listenerCount('moveend'), 0);
+        assert.equal(frames.pending, 0);
+    });
+}
+
+for (const longitude of [2.00005, 2.3]) {
+    test(`le recentrage volontaire à ${longitude} respecte la réduction des animations`, async (t) => {
+        const { recenter, gps, time, map, camera, frames } =
+            await setupBackgroundWatch(t, { deferRecenter: true });
+        map.reducedMotion = true;
+        const action = recenter();
+        gps[0].resolve({ ...fix(time + 500), longitude, speed: 0, heading: null });
+        await action;
+        assert.equal(map.moves.length, 1);
+        assert.equal(map.movement, null);
+        assert.equal(camera.isFollowing(), true);
+        assert.deepEqual(map.center, [longitude, 48]);
+        assert.equal(map.listenerCount('moveend'), 0);
+        frames.step(250);
+        assert.equal(frames.pending, 0);
+    });
+}
+
+test('changer de vue pendant un vol conserve le cadrage atteint et suspend le suivi', async (t) => {
+    const { recenter, map, frames, time, watches, markers, camera } = await setupBackgroundWatch(t);
+    await recenter();
+    assert.equal(map.movement.method, 'flyTo');
+    const flightCenter = [4, 48];
+    map.center = flightCenter;
+    watches[0].position({ ...fix(time + 600), longitude: 7 });
+
+    const view = camera.setView();
+    assert.equal(map.movement.method, 'easeTo');
+    assert.equal(map.movement.options.duration, 700);
+    assert.equal(camera.isFollowing(), false);
+    map.endMovement();
+    assert.equal(await view, true);
+    frames.step(675);
+    assert.deepEqual(map.center, flightCenter);
+    assert.equal(markers.at(-1), 7);
+    assert.equal(map.jumps.length, 0);
+    assert.equal(map.listenerCount('moveend'), 0);
+    assert.equal(frames.pending, 0);
+});
+
+test('un arrêt natif du vol au même pitch ne relance pas le suivi', async (t) => {
+    const { recenter, map, frames, time, watches, markers, camera } = await setupBackgroundWatch(t);
+    await recenter();
+    assert.equal(map.movement.method, 'flyTo');
+    watches[0].position({ ...fix(time + 600), longitude: 7 });
+
+    map.stop();
+    frames.step(675);
+    assert.equal(camera.isFollowing(), false);
+    assert.equal(markers.at(-1), 7);
+    assert.equal(map.jumps.length, 0);
+    assert.equal(map.listenerCount('moveend'), 0);
+    assert.equal(frames.pending, 0);
+});
+
+test('un second clic remplace le vol, la saisie seule le laisse avancer, la station prend la main', async (t) => {
+    const app = await setupBackgroundWatch(t, { deferRecenter: true });
+    const { recenter, gps, time, map, camera, frames } = app;
+    const { input } = await setupSearch(app);
+    const first = recenter();
+    gps[0].resolve({ ...fix(time + 500), longitude: 2.2 });
+    await first;
+    const oldTransition = map.movement.eventData;
+    const second = recenter();
+    gps[1].resolve({ ...fix(time + 600), longitude: 2.3 });
+    await second;
+    map.emit('moveend', oldTransition);
+    assert.equal(map.listenerCount('moveend'), 1);
+    assert.equal(camera.isFollowing(), true);
+    assert.deepEqual(map.movement.options.center, [2.3, 48]);
+
+    input.value = '';
+    input.dispatchEvent(new Event('input'));
+    assert.equal(map.movement.method, 'flyTo');
+    app.selectStation({ id: 8 });
+    assert.equal(map.movement, null);
+    assert.equal(camera.isFollowing(), false);
+    assert.equal(map.listenerCount('moveend'), 0);
+    frames.step(250);
+    assert.equal(map.jumps.length, 0);
+    assert.equal(frames.pending, 0);
+});
+
+test('la vitesse GPS fiable raccourcit le vol sans le relancer sur les nouveaux fixes', async (t) => {
+    const { recenter, gps, map, time, watches, markers, frames } =
+        await setupBackgroundWatch(t, { deferRecenter: true });
+    const speed = 25 / 3.6;
+    const inaccurate = { ...fix(time + 500), longitude: 2.3, speed, accuracy: 26 };
+    const first = recenter();
+    gps[0].resolve(inaccurate);
+    await first;
+    assert.equal(map.movement.options.duration, 2_000);
+    const moving = { ...inaccurate, timestamp: time + 600, accuracy: 5 };
+    const second = recenter();
+    gps[1].resolve(moving);
+    await second;
+    assert.equal(map.movement.options.duration, 720);
+    watches[0].position({ ...moving, longitude: 2.30002, timestamp: time + 700 });
+    frames.step(450);
+    watches[0].position({ ...moving, longitude: 2.30004, timestamp: time + 800 });
+    frames.step(675);
+    assert.ok(markers.at(-1) > 2.30002);
+    assert.equal(map.moves.length, 2);
+    assert.equal(map.jumps.length, 0);
+    map.endMovement();
+    frames.step(925);
+    assert.deepEqual(map.center, [markers.at(-1), 48]);
+    assert.equal(map.listenerCount('moveend'), 0);
+    assert.equal(frames.pending, 0);
+});
 
 for (const mode of ['bicycle', 'pedestrian']) {
     test(`recentrage GPS en navigation ${mode} : le fix dépassé conserve la projection et son interpolation`, async (t) => {
@@ -1401,7 +1593,11 @@ async function setupSearch(app) {
         'map-search-results': results,
         'map-search-location': locationButton,
     })[id];
-    map.flyTo = (options) => { map.flight = options; };
+    const flyTo = map.flyTo.bind(map);
+    map.flyTo = (options, eventData) => {
+        if (eventData?.cameraTransition) flyTo(options, eventData);
+        else map.flight = options;
+    };
     const initSearch = runInNewContext(`(${searchSource.slice(searchSource.indexOf('async function initSearch'))})`, {
         ...api, document, window: {}, Event, clearTimeout, setTimeout, requestUserPosition,
         Fuse: class {},
@@ -1634,7 +1830,8 @@ test('fond : un GPS ponctuel dépassé pendant le recentrage laisse le marqueur 
     map.endMovement();
     await recenter();
     assert.deepEqual(map.moves.at(-1).center, [9, 48]);
-    map.endMovement();
+    assert.equal(map.moves.length, 1);
+    assert.equal(map.movement, null);
     watches[0].position({ ...fix(time + 700), longitude: 11 });
     frames.step(1_125);
     assert.deepEqual(map.center, [11, 48]);

@@ -12,7 +12,7 @@ export function createCameraController(
 ) {
     let is3D = false;
     let isFollowingUser = false;
-    let isCompassCameraPaused = false;
+    let activeCameraTransition = null;
     let isCameraInteractionActive = false;
     let cameraInteractionId = 0;
     let cameraResumeTimeout = null;
@@ -109,30 +109,48 @@ export function createCameraController(
         return true;
     }
 
-    function animateCamera(options) {
-        map.stop();
-        isCompassCameraPaused = true;
+    function hasReachedRecenter(options, distance = calculateDistanceBetweenCoordinates(
+        map.getCenter().toArray(), options.center,
+    )) {
+        // Tolérances d’arrivée, distinctes du seuil de suivi GPS de 3 m.
+        return distance < 1 &&
+            Math.abs(map.getZoom() - options.zoom) < 0.01 &&
+            Math.abs(map.getPitch() - options.pitch) < 1e-6;
+    }
 
-        const cameraTransition = {};
+    function animateCamera(options, { fly = false, voluntary = false } = {}) {
+        const cameraTransition = { fly };
+        const interactionId = cameraInteractionId;
+        activeCameraTransition = cameraTransition;
         let resolveTransition;
         const transition = new Promise((resolve) => {
             resolveTransition = resolve;
         });
-        function releaseCamera() {
+        function releaseCamera(interrupted = false) {
             map.off('moveend', onMoveEnd);
-            isCompassCameraPaused = false;
-            requestVisualFrame();
+            if (activeCameraTransition !== cameraTransition) return;
+
+            activeCameraTransition = null;
+            if (interrupted && isFollowingUser) setFollowing(false);
+            else requestVisualFrame();
         }
         function onMoveEnd(event) {
             if (event.cameraTransition === cameraTransition) {
-                releaseCamera();
-                resolveTransition(Math.abs(map.getPitch() - options.pitch) < 1e-6);
+                const arrived = voluntary
+                    ? hasReachedRecenter(options)
+                    : Math.abs(map.getPitch() - options.pitch) < 1e-6;
+                const isCurrent = !voluntary || interactionId === cameraInteractionId;
+                releaseCamera(fly && !arrived);
+                resolveTransition(arrived && isCurrent);
             }
         }
 
-        map.on('moveend', onMoveEnd);
         try {
-            map.easeTo(options, { cameraTransition });
+            // Le nouveau mouvement possède déjà la caméra si stop émet un moveend.
+            map.stop();
+            map.on('moveend', onMoveEnd);
+            if (fly) map.flyTo(options, { cameraTransition });
+            else map.easeTo(options, { cameraTransition });
         } catch (error) {
             releaseCamera();
             throw error;
@@ -145,6 +163,11 @@ export function createCameraController(
         if (nextIs3D === undefined) {
             isInitialRecenterPending = false;
             nextIs3D = !is3D;
+        }
+
+        if (!isChangingView && is3D !== nextIs3D && activeCameraTransition?.fly) {
+            // Conserve le cadrage atteint par le vol quand la vue change.
+            setFollowing(false);
         }
 
         const wasFollowing = isFollowingUser;
@@ -219,7 +242,7 @@ export function createCameraController(
             if (shouldUseGpsHeading()) lastStableHeading = null;
             onCompassControlSuspended(true);
             // Annule le recentrage sans réinitialiser les gestionnaires du geste.
-            if (isCompassCameraPaused && !isChangingView) map.stop(true);
+            if (activeCameraTransition && !isChangingView) map.stop(true);
         } else if (!wasFollowing && shouldUseGpsHeading()) {
             pendingUserPosition = visualTargetPosition ?? visualPosition;
         }
@@ -257,7 +280,7 @@ export function createCameraController(
             !isChangingView &&
             !isCameraInteractionActive &&
             !isMouseCameraGestureActive &&
-            !isCompassCameraPaused
+            !activeCameraTransition
         );
     }
 
@@ -556,7 +579,7 @@ export function createCameraController(
         mode = 'pedestrian',
     ) {
         invalidateInteraction();
-        if (isCompassCameraPaused && !isChangingView) map.stop();
+        if (activeCameraTransition && !isChangingView) map.stop();
         isInitialRecenterPending = false;
         cancelVisualFrames();
         pendingUserPosition = null;
@@ -656,7 +679,7 @@ export function createCameraController(
     function recenter(
         position,
         displayedPosition,
-        { preserveInterpolation = false } = {},
+        { preserveInterpolation = false, voluntary = false } = {},
     ) {
         const background = shouldUseGpsHeading();
         const useBackgroundTarget = background && !canSyncBackgroundPosition(position);
@@ -703,14 +726,39 @@ export function createCameraController(
         setFollowing(true);
         if (!useBackgroundTarget && !keepInterpolation) cancelVisualFrames();
 
-        const transition = animateCamera({
+        const options = {
             center: [target.longitude, target.latitude],
             zoom: is3D ? 17.5 : 17,
             pitch: is3D ? 55 : 0,
             duration: 500,
-            essential: true,
-        });
-        if (keepInterpolation) {
+            essential: !voluntary,
+        };
+        let fly = false;
+        if (voluntary && background) {
+            const distance = calculateDistanceBetweenCoordinates(map.getCenter().toArray(), options.center);
+            if (!map.isMoving() && hasReachedRecenter(options, distance)) {
+                requestVisualFrame();
+                return Promise.resolve(true);
+            }
+
+            fly = distance > 100;
+            if (!fly) {
+                const { x, y } = map.project(options.center);
+                const { clientWidth, clientHeight } = map.getContainer();
+                fly = !(x >= 0 && x <= clientWidth && y >= 0 && y <= clientHeight);
+            }
+            options.duration = Math.min(2_000, 320 + 330 * Math.log1p(distance / 100) +
+                90 * Math.abs(options.zoom - map.getZoom()));
+            if (fly && isFreshNavigationPosition(position) &&
+                Number.isFinite(position.accuracy) && position.accuracy >= 0 && position.accuracy <= 25 &&
+                Number.isFinite(position.speed) && position.speed >= MIN_HEADING_SPEED) {
+                // Limite à environ 5 m le déplacement pendant le vol, avec un minimum de 500 ms.
+                options.duration = Math.min(options.duration, Math.max(500, 5_000 / position.speed));
+            }
+        }
+
+        const transition = animateCamera(options, { fly, voluntary });
+        if (keepInterpolation || fly) {
             requestVisualFrame();
         }
         return transition;
@@ -809,7 +857,7 @@ export function createCameraController(
                         isFollowingUser &&
                         !isChangingView &&
                         !isCameraInteractionActive &&
-                        !isCompassCameraPaused))
+                        !activeCameraTransition))
             ) {
                 suspendCameraControl();
             }

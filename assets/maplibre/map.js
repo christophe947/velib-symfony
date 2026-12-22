@@ -233,7 +233,7 @@ class RecenterControl {
                 if (!isCurrent()) return;
 
                 if (!isNavigationActive) showUserMarker(map, userPosition);
-                const movement = recenterOnUser(map, userPosition);
+                const movement = recenterOnUser(map, userPosition, { voluntary: true });
                 activateCompassAfterMove?.(movement);
                 startBackgroundUserTracking(map);
             } catch (error) {

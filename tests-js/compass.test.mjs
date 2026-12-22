@@ -197,16 +197,25 @@ async function createBackgroundCompassHarness(t) {
     const position = { longitude: 2, latitude: 48, timestamp: Date.now() };
     class MapDouble extends EventEmitter {
         pitch = 0;
+        zoom = 13;
+        center = [2, 48];
         movement = null;
         addControl(control) { controls.push(control); control.onAdd(this); }
         addSource() {}
         moveLayer() {}
-        getCanvasContainer() { return { addEventListener: noop, ownerDocument: { addEventListener: noop } }; }
+        getContainer() { return { clientWidth: 390, clientHeight: 844 }; }
+        getCanvasContainer() {
+            return { clientWidth: 390, clientHeight: 0, addEventListener: noop, ownerDocument: { addEventListener: noop } };
+        }
         getPitch() { return this.pitch; }
+        getZoom() { return this.zoom; }
         bearing = 0;
         getBearing() { return this.bearing; }
         jumpTo({ bearing }) { this.bearing = bearing; }
-        getCenter() { return { toArray: () => [2, 48] }; }
+        getCenter() { return { toArray: () => this.center }; }
+        isMoving() { return this.movement !== null; }
+        project() { return { x: 195, y: 422 }; }
+        flyTo(options, event) { this.easeTo(options, event); }
         easeTo(options, event = {}) {
             this.stop();
             this.movement = { options, event };
@@ -221,7 +230,10 @@ async function createBackgroundCompassHarness(t) {
         }
         finishMovement() {
             assert.ok(this.movement);
-            this.pitch = this.movement.options.pitch ?? this.pitch;
+            const { options } = this.movement;
+            this.pitch = options.pitch ?? this.pitch;
+            this.zoom = options.zoom ?? this.zoom;
+            this.center = options.center ?? this.center;
             this.emit('pitch');
             this.stop();
         }
@@ -369,13 +381,40 @@ test('la 3D pendant le GPS et un nouveau recentrage partagent une seule permissi
     const second = app.recenter();
     app.gps[1]();
     await second;
+    assert.equal(app.map.movement, null);
     assert.equal(app.permissions.length, 1);
     app.permissions[0]('granted');
     await new Promise(setImmediate);
-    await app.finishMovement();
     app.assertListeners(1);
     app.emitReading(84);
     assert.deepEqual(app.readings, [84]);
+});
+
+test('la permission tardive reste mémorisée après un vol interrompu au même pitch', async (t) => {
+    const app = await createBackgroundCompassHarness(t);
+    app.changeView();
+    await app.finishMovement();
+    app.map.center = [2.4, 48];
+    app.map.zoom = 17.5;
+    const pending = app.recenter();
+    app.gps[0]();
+    await pending;
+    assert.equal(app.map.movement.options.pitch, 55);
+    assert.equal(app.permissions.length, 1);
+    // Interruption sans geste, donc avec le même identifiant d’interaction.
+    app.map.stop();
+    app.permissions[0]('granted');
+    await new Promise(setImmediate);
+    app.assertListeners(0);
+    assert.equal(app.canReactivateCompass(), true);
+
+    const retry = app.recenter();
+    app.gps[1]();
+    await retry;
+    await app.finishMovement();
+    app.assertListeners(1);
+    assert.equal(app.permissions.length, 1);
+    assert.equal(app.map.listenerCount('moveend'), 0);
 });
 
 test('un recentrage qui remplace la bascule 3D conserve la demande de permission', async (t) => {
