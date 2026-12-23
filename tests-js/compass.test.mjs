@@ -243,7 +243,7 @@ async function createBackgroundCompassHarness(t) {
         fromSource(mapSource, 'let isNavigationActive').replace(/^export /gm, '') +
         '\n({ createMap, activateCompass, reactivateCompassIfEligible, setNavigationActive, clearNavigationMap, setUserFollowing, updateNavigationPosition })',
         {
-            ...compass, console, window, setTimeout, clearTimeout, createCameraController,
+            ...compass, console, window, setTimeout, clearTimeout, queueMicrotask, AbortController, createCameraController,
             maplibregl: { Map: MapDouble }, STYLE_URL: '',
             document: {
                 createElement: () => ({
@@ -253,8 +253,8 @@ async function createBackgroundCompassHarness(t) {
             },
             userTracking: {
                 start: noop, stop: noop,
-                getRecentUserPosition: async () => ({ position: await requestUserPosition() }),
-                isUsableGpsPosition: () => true,
+                waitForRecentUserPosition: async () => ({ position: await requestUserPosition() }),
+                isUsableGpsPosition: Boolean,
             },
             updateUserMarker: noop,
             subscribeToSelectedStation: () => noop,

@@ -242,12 +242,30 @@ class RecenterControl {
                 }
 
                 const activateCompassAfterMove = prepareBackgroundCompass(map, camera.isIn3D());
-                let { position } = await userTracking.getRecentUserPosition(userTracking.STANDARD_GPS_POSITION_POLICY);
-                if (!isCurrent()) return;
+                const policy = userTracking.STANDARD_GPS_POSITION_POLICY;
+                const acquisition = new AbortController();
+                this.acquisition = acquisition;
+                this.button.textContent = '…';
+                this.button.setAttribute('aria-busy', 'true');
+
+                const startedAt = Date.now();
+                let position, latest;
+                do {
+                    ({ position } = await userTracking.waitForRecentUserPosition(policy, {
+                        signal: acquisition.signal,
+                        startedAt,
+                        getAdditionalPositions: () => [camera.getLastGpsPosition()],
+                        acceptPosition: (fix) => fix.timestamp >= (camera.getLastGpsPosition()?.timestamp ?? 0),
+                    }));
+                    if (!isCurrent() || isNavigationActive) return;
+                    latest = camera.getLastGpsPosition();
+                    // Un callback a pu avancer la caméra entre la sélection et la reprise du await.
+                } while (position && latest?.timestamp > position.timestamp &&
+                    !userTracking.isUsableGpsPosition(latest, policy));
 
                 // Un fix déjà accepté peut être en cours d’interpolation ou provenir d’une écriture ponctuelle.
-                const latest = camera.getLastGpsPosition();
-                const preserveInterpolation = latest !== null && (!position || latest.timestamp >= position.timestamp);
+                const preserveInterpolation = position !== null && userTracking.isUsableGpsPosition(latest, policy) &&
+                    latest.timestamp >= position.timestamp;
                 if (preserveInterpolation) position = latest;
                 if (!userTracking.isUsableGpsPosition(position, userTracking.STANDARD_GPS_POSITION_POLICY)) {
                     alert('La position GPS n’est pas assez récente ou précise. Réessaie.');
@@ -258,7 +276,7 @@ class RecenterControl {
                 activateCompassAfterMove?.(movement);
                 startBackgroundUserTracking(map);
             } catch (error) {
-                if (!isCurrent()) return;
+                if (!isCurrent() || error?.name === 'AbortError') return;
                 console.error(
                     'Impossible de récupérer la position GPS :',
                     error,
@@ -268,6 +286,9 @@ class RecenterControl {
                     ? 'Impossible de te localiser. Vérifie que la géolocalisation est autorisée.'
                     : getUserPositionErrorMessage(error));
             } finally {
+                this.acquisition = null;
+                this.button.textContent = '◎';
+                this.button.setAttribute('aria-busy', 'false');
                 this.button.disabled = false;
             }
         });
@@ -278,6 +299,7 @@ class RecenterControl {
     }
 
     onRemove() {
+        this.acquisition?.abort();
         this.container.remove();
         this.map = undefined;
     }
@@ -350,6 +372,7 @@ export function createMap({ bicycleDiagnostics: diagnostics } = {}) {
     // Prevent an unhandled rejection if the style fails before navigation is requested.
     styleReady.catch(() => {});
 
+    const recenterControl = new RecenterControl();
     const cameraController = createCameraController(map, {
         bicycleDiagnostics,
         onViewModeChange: (is3D) => {
@@ -357,6 +380,11 @@ export function createMap({ bicycleDiagnostics: diagnostics } = {}) {
         },
         onVisualPositionFrame: (position) => {
             renderUserMarker(map, position);
+        },
+        onInteractionInvalidated: () => {
+            const acquisition = recenterControl.acquisition;
+            // Une recherche lancée par le même geste peut reprendre le watch temporaire.
+            if (acquisition) queueMicrotask(() => acquisition.abort());
         },
         onCompassControlSuspended: (stopListening) => {
             hideUserMarkerCompass(map);
@@ -367,7 +395,6 @@ export function createMap({ bicycleDiagnostics: diagnostics } = {}) {
         shouldUseGpsHeading: () => !isNavigationActive,
     });
 
-    const recenterControl = new RecenterControl();
     map.addControl(
         new ViewModeControl(cameraController, () => recenterControl.button?.disabled),
         'top-right',

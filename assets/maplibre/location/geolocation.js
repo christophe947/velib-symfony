@@ -245,7 +245,7 @@ export function getUserPositionErrorMessage(error) {
     return 'La position GPS n’a pas pu être obtenue. Vérifie les autorisations et réessaie.';
 }
 
-export function startWatchingPosition(onPosition, onError) {
+export function startWatchingPosition(onPosition, onError, { maximumAge = 1000 } = {}) {
     if (!navigator.geolocation) {
         onError?.(new Error('Geolocation unavailable'));
         return null;
@@ -269,7 +269,7 @@ export function startWatchingPosition(onPosition, onError) {
         },
         {
             enableHighAccuracy: true,
-            maximumAge: 1000,
+            maximumAge,
             timeout: 10000,
         },
     );

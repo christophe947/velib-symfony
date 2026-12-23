@@ -5,6 +5,7 @@ export function createCameraController(
     {
         onViewModeChange = () => {},
         onCompassControlSuspended = () => {},
+        onInteractionInvalidated = () => {},
         onVisualPositionFrame = () => {},
         shouldUseGpsHeading = () => true,
         bicycleDiagnostics,
@@ -264,7 +265,9 @@ export function createCameraController(
 
     function invalidateInteraction() {
         cancelPendingNavigationRecenter();
-        return ++cameraInteractionId;
+        const interactionId = ++cameraInteractionId;
+        onInteractionInvalidated();
+        return interactionId;
     }
 
     function canUseCompass() {

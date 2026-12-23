@@ -27,7 +27,7 @@ import {
 } from './locationSearch.js';
 import { geocodeCandidates } from './geocoding.js';
 import { findNearbyStations } from './nearbyStations.js';
-import { getRecentUserPosition } from '../location/userTracking.js';
+import { getRecentUserPosition, waitForRecentUserPosition } from '../location/userTracking.js';
 
 const NEARBY_POSITION_POLICY = { maximumAge: 5_000, maximumAccuracy: 50 };
 
@@ -87,12 +87,15 @@ export async function initSearch(map) {
 
     let debounceTimer = null;
     let searchVersion = 0;
+    let locationAcquisition = null;
     let displayedStations = [];
     let currentMode = 'bikes';
 
     function beginSearchIntent() {
         clearTimeout(debounceTimer);
         debounceTimer = null;
+        locationAcquisition?.abort();
+        locationAcquisition = null;
         if (locationButton) {
             locationButton.disabled = false;
         }
@@ -428,6 +431,7 @@ export async function initSearch(map) {
     });
 
     locationButton?.addEventListener('click', async () => {
+        if (locationButton.disabled) return;
         const interactionId = invalidateCameraInteraction();
         const version = beginSearchIntent();
         locationButton.disabled = true;
@@ -442,8 +446,15 @@ export async function initSearch(map) {
         results.style.display = 'block';
 
         try {
-            const { position, fromWatch } = await getRecentUserPosition(NEARBY_POSITION_POLICY);
+            let result;
+            if (isNavigationActive) {
+                result = await getRecentUserPosition(NEARBY_POSITION_POLICY);
+            } else {
+                locationAcquisition = new AbortController();
+                result = await waitForRecentUserPosition(NEARBY_POSITION_POLICY, { signal: locationAcquisition.signal });
+            }
             if (version !== searchVersion) return;
+            const { position, fromWatch } = result;
             if (!position) {
                 results.innerHTML = `
                     <div class="search-results-section-title">La position GPS n’est pas assez récente ou précise. Réessaie.</div>
@@ -470,6 +481,10 @@ export async function initSearch(map) {
             if (version !== searchVersion) {
                 return;
             }
+            if (error?.name === 'AbortError') {
+                clearSearchResults();
+                return;
+            }
 
             const message = error?.message === 'Geolocation unavailable'
                 ? 'La géolocalisation n’est pas disponible sur ce navigateur.'
@@ -481,6 +496,7 @@ export async function initSearch(map) {
             `;
         } finally {
             if (version === searchVersion) {
+                locationAcquisition = null;
                 locationButton.disabled = false;
             }
         }

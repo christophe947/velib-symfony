@@ -1,11 +1,13 @@
 import { isValidGpsPosition, requestUserPosition, startWatchingPosition } from './geolocation.js';
 
-let backgroundWatch = null;
+let activeWatch = null;
+const pendingPositions = new Set();
+const POSITION_WAIT_MS = 10_000;
 
 export const STANDARD_GPS_POSITION_POLICY = { maximumAge: 10_000, maximumAccuracy: 50 };
 
 export function getLastBackgroundPosition() {
-    return backgroundWatch?.position ?? null;
+    return activeWatch?.background ? activeWatch.position : null;
 }
 
 export function isUsableGpsPosition(position, { maximumAge, maximumAccuracy }, now = Date.now()) {
@@ -13,22 +15,23 @@ export function isUsableGpsPosition(position, { maximumAge, maximumAccuracy }, n
         Number.isFinite(position.accuracy) && position.accuracy >= 0 && position.accuracy <= maximumAccuracy;
 }
 
-export async function getRecentUserPosition(policy, getAdditionalPositions) {
-    function selectPosition(requestedPosition) {
-        const now = Date.now();
-        const watchedPosition = getLastBackgroundPosition();
-        const candidates = [watchedPosition, ...(getAdditionalPositions?.() ?? []), requestedPosition];
-        let position = null;
-        for (const candidate of candidates) {
-            if (isUsableGpsPosition(candidate, policy, now) &&
-                (!position || candidate.timestamp > position.timestamp)) {
-                position = candidate;
-            }
+function selectPosition(policy, watchedPosition, candidates, acceptPosition = () => true) {
+    const now = Date.now();
+    let position = null;
+    for (const candidate of [watchedPosition, ...candidates]) {
+        if (isUsableGpsPosition(candidate, policy, now) && acceptPosition(candidate) &&
+            (!position || candidate.timestamp > position.timestamp)) {
+            position = candidate;
         }
-        return { position, fromWatch: position !== null && position === watchedPosition };
     }
+    return { position, fromWatch: position !== null && position === watchedPosition };
+}
 
-    const cached = selectPosition();
+export async function getRecentUserPosition(policy, getAdditionalPositions) {
+    const select = (requestedPosition) => selectPosition(policy, getLastBackgroundPosition(), [
+        ...(getAdditionalPositions?.() ?? []), requestedPosition,
+    ]);
+    const cached = select();
     if (cached.position) return cached;
 
     let requestedPosition;
@@ -40,43 +43,110 @@ export async function getRecentUserPosition(policy, getAdditionalPositions) {
         acquisitionError = error;
     }
 
-    const resolved = selectPosition(requestedPosition);
+    const resolved = select(requestedPosition);
     if (!resolved.position && acquisitionError) throw acquisitionError;
     return resolved;
 }
 
-export function start(onPosition, onError) {
-    if (backgroundWatch) {
-        return;
-    }
+export async function waitForRecentUserPosition(policy, {
+    signal, getAdditionalPositions, acceptPosition, startedAt = Date.now(),
+} = {}) {
+    const abortError = () => new DOMException('Acquisition GPS annulée', 'AbortError');
+    const deadline = startedAt + POSITION_WAIT_MS;
+    const select = (position) => selectPosition(policy, getLastBackgroundPosition(), [
+        ...(getAdditionalPositions?.() ?? []), activeWatch?.position, position,
+    ], acceptPosition);
+    const timeoutError = { code: 3 };
 
-    // Un ancien callback peut arriver après clearWatch, même si l'identifiant est réutilisé.
-    const watch = { id: null, position: null };
-    backgroundWatch = watch;
+    if (signal?.aborted) throw abortError();
+    if (Date.now() >= deadline) throw timeoutError;
+    const cached = select();
+    if (cached.position) return cached;
+
+    return new Promise((resolve, reject) => {
+        let receivedFix = false;
+        const finish = (result, error) => {
+            if (!pendingPositions.delete(request)) return;
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', abort);
+            if (pendingPositions.size === 0 && activeWatch && !activeWatch.background) closeWatch();
+            if (error) reject(error);
+            else resolve(result);
+        };
+        const expire = () => {
+            finish({ position: null, fromWatch: false }, receivedFix ? null : timeoutError);
+        };
+        const abort = () => finish(null, abortError());
+        const request = {
+            position(position) {
+                if (Date.now() >= deadline) {
+                    expire();
+                    return;
+                }
+                receivedFix = true;
+                const candidate = select(position);
+                if (candidate.position) finish(candidate);
+            },
+            error(error) {
+                if (Date.now() >= deadline) expire();
+                else if (error?.code !== 2 && error?.code !== 3) finish(null, error);
+            },
+            abort,
+        };
+        const timer = setTimeout(expire, Math.max(0, deadline - Date.now()));
+        pendingPositions.add(request);
+        signal?.addEventListener('abort', abort, { once: true });
+        if (!activeWatch) openWatch(null);
+    });
+}
+
+function openWatch(background) {
+    // L'identité de l'objet protège aussi contre la réutilisation d'un identifiant natif.
+    const watch = { id: null, position: null, background };
+    activeWatch = watch;
+    const notifyError = (error) => {
+        if (activeWatch !== watch) return;
+        background?.onError?.(error);
+        for (const request of pendingPositions) request.error(error);
+        // Un watch refusé ne fournira plus de fix aux prochaines demandes.
+        if (activeWatch === watch && error?.code === 1) closeWatch();
+    };
     try {
         watch.id = startWatchingPosition(
             (position) => {
-                if (backgroundWatch !== watch) return;
+                if (activeWatch !== watch) return;
                 if (isValidGpsPosition(position, Date.now()) && position.timestamp > (watch.position?.timestamp ?? 0)) {
                     watch.position = position;
                 }
-                onPosition?.(position);
+                background?.onPosition?.(position);
+                for (const request of pendingPositions) request.position(position);
             },
-            (error) => {
-                if (backgroundWatch === watch) onError?.(error);
-            },
+            notifyError,
+            background ? undefined : { maximumAge: 0 },
         );
+    } catch (error) {
+        notifyError(error);
+        if (background) throw error;
     } finally {
-        if (backgroundWatch === watch && watch.id === null) backgroundWatch = null;
+        if (activeWatch === watch && watch.id === null) activeWatch = null;
+        else if (activeWatch !== watch && watch.id !== null) navigator.geolocation.clearWatch(watch.id);
     }
 }
 
-export function stop() {
-    if (!backgroundWatch) {
-        return;
-    }
+function closeWatch() {
+    if (!activeWatch) return;
+    const { id } = activeWatch;
+    activeWatch = null;
+    if (id !== null) navigator.geolocation.clearWatch(id);
+}
 
-    const { id } = backgroundWatch;
-    backgroundWatch = null;
-    navigator.geolocation.clearWatch(id);
+export function start(onPosition, onError) {
+    if (activeWatch?.background) return;
+    closeWatch();
+    openWatch({ onPosition, onError });
+}
+
+export function stop() {
+    closeWatch();
+    for (const request of pendingPositions) request.abort();
 }
