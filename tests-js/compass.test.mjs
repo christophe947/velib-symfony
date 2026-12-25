@@ -253,6 +253,7 @@ async function createBackgroundCompassHarness(t) {
             },
             userTracking: {
                 start: noop, stop: noop,
+                STANDARD_GPS_POSITION_POLICY: { maximumAge: 10_000, maximumAccuracy: 50 },
                 waitForRecentUserPosition: async () => ({ position: await requestUserPosition() }),
                 isUsableGpsPosition: Boolean,
             },

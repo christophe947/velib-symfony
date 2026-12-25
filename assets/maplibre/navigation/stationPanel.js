@@ -6,7 +6,7 @@ import {
 } from '../location/geolocation.js';
 import {
     getLastBackgroundPosition,
-    getRecentUserPosition,
+    waitForRecentUserPosition,
     STANDARD_GPS_POSITION_POLICY,
 } from '../location/userTracking.js';
 import { getRoute } from './routing.js';
@@ -735,6 +735,7 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
     const mode = activeButton.dataset.routeMode;
     const previewRenderId = stationPanelRenderId;
     const previewSessionId = ++navigationSessionId;
+    const acquisition = new AbortController();
 
     joinModeButtons.forEach((button) => {
         button.disabled = true;
@@ -763,6 +764,7 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
         }
 
         finishJoinCalculation = null;
+        acquisition.abort();
         joinModeButtons.forEach((button) => {
             button.disabled = false;
             button.removeAttribute('aria-busy');
@@ -785,9 +787,10 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
     let routeStep = 'gps';
 
     try {
-        const { position: userPosition } = await getRecentUserPosition(
-            STANDARD_GPS_POSITION_POLICY, getSessionGpsPositions,
-        );
+        const { position: userPosition } = await waitForRecentUserPosition(STANDARD_GPS_POSITION_POLICY, {
+            signal: acquisition.signal,
+            getAdditionalPositions: getSessionGpsPositions,
+        });
 
         if (!isCurrent()) {
             return;
@@ -845,11 +848,10 @@ async function calculateJoinRoute(map, styleReady, station, activeButton) {
             presentStationPanel(true);
         }
     } catch (error) {
-        console.error('Impossible de calculer l’itinéraire :', error);
-
-        if (!isCurrent()) {
+        if (!isCurrent() || error?.name === 'AbortError') {
             return;
         }
+        console.error('Impossible de calculer l’itinéraire :', error);
 
         if (routeStep === 'presentation') {
             map.stop();
@@ -1191,6 +1193,7 @@ export function initStationPanel(
     plannerElement.innerHTML = renderRoutePlanner();
     routePlannerController = createRoutePlannerController(plannerElement, {
         getAdditionalGpsPositions: getSessionGpsPositions,
+        isNavigationActive: isNavigationFlowActive,
         onChange: (selections) =>
             handleRoutePlannerStateChange(selections, map),
     });
@@ -1322,6 +1325,7 @@ export function initStationPanel(
         setRouteSearchApi: (searchApi) =>
             routePlannerController?.setSearchApi(searchApi),
         destroy: () => {
+            finishJoinCalculation?.();
             unsubscribeMultimodalNavigation?.();
             unsubscribeMultimodalNavigation = null;
             multimodalNavigationController?.stop();
@@ -2130,6 +2134,7 @@ function stopNavigation(
     clearNavigationPaneCollapseTimeout();
 
     // Invalide les opérations asynchrones de la session.
+    finishJoinCalculation?.();
     navigationSessionId++;
     isPlannerNavigationStarting = false;
     pendingDestinationChange?.abortController.abort();
@@ -2550,6 +2555,7 @@ async function updateStationPanel(
 
     clearNavigationPaneCollapseTimeout();
 
+    finishJoinCalculation?.();
     const renderId = ++stationPanelRenderId;
     displayedStation = station;
     joinRoutePreview = null;

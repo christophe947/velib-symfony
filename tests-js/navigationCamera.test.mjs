@@ -1388,6 +1388,37 @@ test('localisation à froid : l’expiration libère le watch et restaure le bou
     assert.equal(button.textContent, '◎');
 });
 
+for (const newerUnusableFix of [false, true]) {
+    test(`recentrage à 3 s : ${newerUnusableFix ? 'écarte le fix dépassé par la caméra' : 'accepte le fix à 57 m'}`, async (t) => {
+        const { recenter, map, watches, time, button, markers, gps, cleared } =
+            await setupBackgroundWatch(t, { deferRecenter: true });
+        let now = time + 3_000;
+        t.mock.method(Date, 'now', () => now);
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const action = recenter();
+        watches[0].position({ ...fix(now), longitude: 6, accuracy: 57 });
+        if (newerUnusableFix) {
+            now += 1;
+            watches[0].position({ ...fix(now), longitude: 7, accuracy: 101 });
+        }
+        now = time + 6_000;
+        t.mock.timers.tick(3_000);
+        if (newerUnusableFix) {
+            await Promise.resolve();
+            assert.equal(button.disabled, true);
+            assert.deepEqual(map.moves, []);
+            watches[0].position({ ...fix(now), longitude: 8, accuracy: 57 });
+        }
+        await action;
+        assert.deepEqual(map.moves.at(-1).center, [newerUnusableFix ? 8 : 6, 48]);
+        assert.deepEqual(markers, [2, 3]);
+        assert.equal(button.disabled, false);
+        assert.equal(gps.length, 0);
+        assert.equal(watches.length, 1);
+        assert.deepEqual(cleared, []);
+    });
+}
+
 test('recentrage de fond : réutilise un fix de 500 ms et conserve l’interpolation', async (t) => {
     const { recenter, map, frames, gps, markers, watches } = await setupBackgroundWatch(t);
     const point = { ...fix(Date.now() - 500), longitude: 7 };
@@ -2049,7 +2080,9 @@ test('« Autour de moi » nettoie son watch temporaire si la navigation démarre
     const app = await setupBackgroundWatch(t, { deferRecenter: true, cold: true });
     const { api, map, watches, cleared, gps, time, markers } = app;
     const { locationButton, results } = await setupSearch(app);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     locationButton.dispatchEvent(new Event('click'));
+    watches[0].position({ ...fix(time), accuracy: 57 });
 
     api.setNavigationActive(true, null, 'bicycle', map);
     api.stopBackgroundUserTracking();
@@ -2057,6 +2090,7 @@ test('« Autour de moi » nettoie son watch temporaire si la navigation démarre
     assert.equal(api.updateNavigationPosition(map, raw, { ...raw, longitude: 2.0015 }), true);
     assert.deepEqual(cleared, [0]);
     watches[0].position({ ...raw, longitude: 2.003, timestamp: time + 1_100 });
+    t.mock.timers.tick(10_000);
     await new Promise(setImmediate);
 
     assert.equal(results.innerHTML, '');

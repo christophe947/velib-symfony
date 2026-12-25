@@ -411,6 +411,7 @@ for (const [label, readings] of [
     ['fix ancien puis récent à 50 m', [[30, 5, 11_000], [650, 50]]],
     ['cache récent mais imprécis', [[20, 120, 400], [650, 15]]],
     ['précision légèrement supérieure à 50 m', [[200, 50.01], [850, 50]]],
+    ['57 m puis 10 m à 1 s', [[100, 57], [1_000, 10]]],
 ]) {
     test(`recherche GPS à froid : ${label}`, async (t) => {
         const { app, time, watches, clearedWatches, advance } = await setupNearbySearch(t);
@@ -440,6 +441,30 @@ for (const [label, readings] of [
     });
 }
 
+for (const accuracy of [57, 100]) {
+    test(`recherche à froid : accepte ${accuracy} m à 3 s sans nouveau fix`, async (t) => {
+        const { app, watches, clearedWatches, advance } = await setupNearbySearch(t);
+        await app.locate();
+        advance(100);
+        t.mock.timers.tick(100);
+        watches[0]({ ...gpsFix, coords: { ...gpsFix.coords, accuracy } });
+        advance(2_899);
+        t.mock.timers.tick(2_899);
+        await setImmediate();
+        assert.equal(app.locationButton.disabled, true);
+        assert.equal(app.map.flight, undefined);
+        advance(1);
+        t.mock.timers.tick(1);
+        await setImmediate();
+        assert.match(app.results.innerHTML, /Votre position/);
+        assert.equal(app.locationButton.disabled, false);
+        assert.equal(app.locationRequests, 0);
+        assert.deepEqual(clearedWatches, [1]);
+        t.mock.timers.tick(10_000);
+        assert.deepEqual(clearedWatches, [1]);
+    });
+}
+
 for (const delayTimer of [false, true]) {
     test(`le délai global du watch temporaire tient ${delayTimer ? 'quand le timer est retardé' : 'malgré les fixes imprécis'}`, async (t) => {
         const { app, watches, clearedWatches, advance } = await setupNearbySearch(t);
@@ -447,7 +472,7 @@ for (const delayTimer of [false, true]) {
         for (let i = 0; i < 3; i++) {
             advance(3_000);
             t.mock.timers.tick(3_000);
-            watches[0]({ ...gpsFix, coords: { ...gpsFix.coords, accuracy: 85 } });
+            watches[0]({ ...gpsFix, coords: { ...gpsFix.coords, accuracy: 101 } });
             await setImmediate();
             assert.equal(app.locationButton.disabled, true);
         }
@@ -464,6 +489,68 @@ for (const delayTimer of [false, true]) {
         watches[0](gpsFix);
         await setImmediate();
         assert.equal(app.map.flight, undefined);
+        assert.deepEqual(clearedWatches, [1]);
+    });
+}
+
+for (const age of [500, 2_500]) {
+    test(`recherche : réévalue le fix du watch de fond âgé initialement de ${age} ms`, async (t) => {
+        const { app, time, watches, clearedWatches, advance } = await setupNearbySearch(t);
+        app.startBackgroundUserTracking(app.map);
+        watches[0]({ coords: { ...gpsFix.coords, accuracy: 57 }, timestamp: time - age });
+        await app.locate();
+        advance(1_000);
+        t.mock.timers.tick(1_000);
+        watches[0]({ coords: { ...gpsFix.coords, accuracy: 101 }, timestamp: time + 1_000 });
+        advance(2_000);
+        t.mock.timers.tick(2_000);
+        await setImmediate();
+        assert.equal(app.locationButton.disabled, age === 2_500);
+        assert.deepEqual(app.map.flight, age === 500 ? { center: [2.401, 48.801], zoom: 15 } : undefined);
+        assert.equal(watches.length, 1);
+        assert.deepEqual(clearedWatches, []);
+        if (age === 2_500) {
+            advance(7_000);
+            t.mock.timers.tick(7_000);
+            await setImmediate();
+            assert.equal(app.locationButton.disabled, false);
+            assert.match(app.results.innerHTML, /pas assez récente ou précise/);
+        }
+    });
+}
+
+test('les demandes décalées gardent leurs propres délais et partagent le watch', async (t) => {
+    const { app, watches, clearedWatches, advance } = await setupNearbySearch(t);
+    const policy = { maximumAge: 5_000, maximumAccuracy: 50 };
+    const first = app.tracking.waitForRecentUserPosition(policy);
+    advance(1_000);
+    t.mock.timers.tick(1_000);
+    watches[0]({ coords: { ...gpsFix.coords, accuracy: 57 }, timestamp: Date.now() });
+    const second = app.tracking.waitForRecentUserPosition(policy);
+    advance(2_000);
+    t.mock.timers.tick(2_000);
+    assert.equal((await first).position.accuracy, 57);
+    assert.deepEqual(clearedWatches, []);
+    advance(1_000);
+    t.mock.timers.tick(1_000);
+    assert.equal((await second).position.accuracy, 57);
+    assert.equal(watches.length, 1);
+    assert.deepEqual(clearedWatches, [1]);
+});
+
+for (const cancelled of [false, true]) {
+    test(`le timer de tolérance ${cancelled ? 'est annulé par une nouvelle intention' : 'ne valide rien après l’expiration'}`, async (t) => {
+        const { app, watches, clearedWatches, advance } = await setupNearbySearch(t);
+        await app.locate();
+        watches[0]({ coords: { ...gpsFix.coords, accuracy: 57 }, timestamp: Date.now() });
+        if (cancelled) app.closeSearch();
+        advance(10_001);
+        t.mock.timers.tick(3_000);
+        await setImmediate();
+        assert.equal(app.locationButton.disabled, false);
+        assert.equal(app.map.flight, undefined);
+        if (cancelled) assert.equal(app.results.innerHTML, '');
+        else assert.match(app.results.innerHTML, /pas assez récente ou précise/);
         assert.deepEqual(clearedWatches, [1]);
     });
 }

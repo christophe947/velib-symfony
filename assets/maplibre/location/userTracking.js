@@ -3,6 +3,8 @@ import { isValidGpsPosition, requestUserPosition, startWatchingPosition } from '
 let activeWatch = null;
 const pendingPositions = new Set();
 const POSITION_WAIT_MS = 10_000;
+const ACCURACY_RELAXATION_MS = 3_000;
+const RELAXED_MAXIMUM_ACCURACY = 100;
 
 export const STANDARD_GPS_POSITION_POLICY = { maximumAge: 10_000, maximumAccuracy: 50 };
 
@@ -53,21 +55,33 @@ export async function waitForRecentUserPosition(policy, {
 } = {}) {
     const abortError = () => new DOMException('Acquisition GPS annulée', 'AbortError');
     const deadline = startedAt + POSITION_WAIT_MS;
-    const select = (position) => selectPosition(policy, getLastBackgroundPosition(), [
-        ...(getAdditionalPositions?.() ?? []), activeWatch?.position, position,
-    ], acceptPosition);
+    const relaxAt = startedAt + ACCURACY_RELAXATION_MS;
+    const relaxedPolicy = { ...policy, maximumAccuracy: RELAXED_MAXIMUM_ACCURACY };
+    const select = (currentPolicy, position, retained) => {
+        const selected = selectPosition(currentPolicy, getLastBackgroundPosition(), [
+            ...(getAdditionalPositions?.() ?? []), activeWatch?.position, position, retained?.position,
+        ], acceptPosition);
+        return {
+            position: selected.position,
+            fromWatch: selected.fromWatch || (retained?.fromWatch === true && selected.position === retained.position),
+            maximumAccuracy: currentPolicy.maximumAccuracy,
+        };
+    };
     const timeoutError = { code: 3 };
 
     if (signal?.aborted) throw abortError();
-    if (Date.now() >= deadline) throw timeoutError;
-    const cached = select();
+    const now = Date.now();
+    if (now >= deadline) throw timeoutError;
+    const cached = select(now >= relaxAt ? relaxedPolicy : policy);
     if (cached.position) return cached;
 
     return new Promise((resolve, reject) => {
+        let retained = now < relaxAt ? select(relaxedPolicy) : null;
         let receivedFix = false;
         const finish = (result, error) => {
             if (!pendingPositions.delete(request)) return;
             clearTimeout(timer);
+            clearTimeout(relaxTimer);
             signal?.removeEventListener('abort', abort);
             if (pendingPositions.size === 0 && activeWatch && !activeWatch.background) closeWatch();
             if (error) reject(error);
@@ -77,16 +91,20 @@ export async function waitForRecentUserPosition(policy, {
             finish({ position: null, fromWatch: false }, receivedFix ? null : timeoutError);
         };
         const abort = () => finish(null, abortError());
+        const evaluate = (position) => {
+            const now = Date.now();
+            if (now >= deadline) {
+                expire();
+                return;
+            }
+            if (position) receivedFix = true;
+            const relaxed = now >= relaxAt;
+            const candidate = select(relaxed ? relaxedPolicy : policy, position, retained);
+            if (candidate.position) finish(candidate);
+            else if (!relaxed) retained = select(relaxedPolicy, position, retained);
+        };
         const request = {
-            position(position) {
-                if (Date.now() >= deadline) {
-                    expire();
-                    return;
-                }
-                receivedFix = true;
-                const candidate = select(position);
-                if (candidate.position) finish(candidate);
-            },
+            position: evaluate,
             error(error) {
                 if (Date.now() >= deadline) expire();
                 else if (error?.code !== 2 && error?.code !== 3) finish(null, error);
@@ -94,6 +112,7 @@ export async function waitForRecentUserPosition(policy, {
             abort,
         };
         const timer = setTimeout(expire, Math.max(0, deadline - Date.now()));
+        const relaxTimer = now < relaxAt ? setTimeout(evaluate, Math.max(0, relaxAt - Date.now())) : null;
         pendingPositions.add(request);
         signal?.addEventListener('abort', abort, { once: true });
         if (!activeWatch) openWatch(null);

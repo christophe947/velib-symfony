@@ -1,11 +1,13 @@
 import { getUserPositionErrorMessage } from '../location/geolocation.js';
-import { getRecentUserPosition, STANDARD_GPS_POSITION_POLICY } from '../location/userTracking.js';
+import { getRecentUserPosition, STANDARD_GPS_POSITION_POLICY, waitForRecentUserPosition } from '../location/userTracking.js';
 import { renderRoutePlaceSuggestions } from './ui/routePlannerView.js';
 
 const MIN_QUERY_LENGTH = 3;
 const SEARCH_DEBOUNCE_MS = 250;
 
-export function createRoutePlannerController(element, { onChange, getAdditionalGpsPositions } = {}) {
+export function createRoutePlannerController(element, {
+    onChange, getAdditionalGpsPositions, isNavigationActive = () => false,
+} = {}) {
     if (!element) {
         return null;
     }
@@ -115,10 +117,16 @@ export function createRoutePlannerController(element, { onChange, getAdditionalG
         notifyChange();
     }
 
-    function hideSuggestions(field) {
+    function invalidateFieldRequest(field) {
         clearTimeout(field.debounceId);
         field.debounceId = null;
-        field.requestId += 1;
+        field.gpsAcquisition?.abort();
+        field.gpsAcquisition = null;
+        return ++field.requestId;
+    }
+
+    function hideSuggestions(field) {
+        invalidateFieldRequest(field);
         field.suggestions.hidden = true;
         field.input.setAttribute('aria-expanded', 'false');
     }
@@ -191,10 +199,9 @@ export function createRoutePlannerController(element, { onChange, getAdditionalG
     function handleInput(name, field) {
         field.selected = null;
         field.candidates = [];
-        field.requestId += 1;
-        const requestId = field.requestId;
-        clearTimeout(field.debounceId);
-        field.debounceId = null;
+        const requestId = invalidateFieldRequest(field);
+        const origin = fields.get('origin');
+        if (field !== origin && origin.gpsAcquisition) hideSuggestions(origin);
 
         const query = field.input.value.replace(/\s+/g, ' ').trim();
         stateChanged();
@@ -228,9 +235,6 @@ export function createRoutePlannerController(element, { onChange, getAdditionalG
     }
 
     function selectCandidate(field, candidate) {
-        field.requestId += 1;
-        clearTimeout(field.debounceId);
-        field.debounceId = null;
         field.selected = {
             type: candidate.type,
             label: candidate.label,
@@ -245,8 +249,10 @@ export function createRoutePlannerController(element, { onChange, getAdditionalG
     }
 
     async function selectCurrentLocation(field) {
-        field.requestId += 1;
-        const requestId = field.requestId;
+        const requestId = invalidateFieldRequest(field);
+        const navigationWasActive = isNavigationActive();
+        const acquisition = new AbortController();
+        field.gpsAcquisition = acquisition;
         const inputValue = field.input.value;
         field.selected = null;
         field.candidates = [];
@@ -254,15 +260,22 @@ export function createRoutePlannerController(element, { onChange, getAdditionalG
         renderSuggestions(field, { loading: true });
 
         try {
-            const { position } = await getRecentUserPosition(
-                STANDARD_GPS_POSITION_POLICY, getAdditionalGpsPositions,
-            );
+            const { position } = navigationWasActive
+                ? await getRecentUserPosition(STANDARD_GPS_POSITION_POLICY, getAdditionalGpsPositions)
+                : await waitForRecentUserPosition(STANDARD_GPS_POSITION_POLICY, {
+                    signal: acquisition.signal,
+                    getAdditionalPositions: getAdditionalGpsPositions,
+                });
 
             if (
                 destroyed ||
                 field.requestId !== requestId ||
                 field.input.value !== inputValue
             ) {
+                return;
+            }
+            if (!navigationWasActive && isNavigationActive()) {
+                hideSuggestions(field);
                 return;
             }
 
@@ -285,6 +298,10 @@ export function createRoutePlannerController(element, { onChange, getAdditionalG
             if (destroyed || field.requestId !== requestId) {
                 return;
             }
+            if (error?.name === 'AbortError') {
+                hideSuggestions(field);
+                return;
+            }
 
             console.warn('Impossible de récupérer la position de départ :', error);
             renderSuggestions(field, {
@@ -293,6 +310,8 @@ export function createRoutePlannerController(element, { onChange, getAdditionalG
                 showCurrentLocation: true,
             });
             stateChanged();
+        } finally {
+            if (field.gpsAcquisition === acquisition) field.gpsAcquisition = null;
         }
     }
 
@@ -462,10 +481,7 @@ export function createRoutePlannerController(element, { onChange, getAdditionalG
         destroy() {
             destroyed = true;
             eventController.abort();
-            fields.forEach((field) => {
-                clearTimeout(field.debounceId);
-                field.requestId += 1;
-            });
+            fields.forEach(invalidateFieldRequest);
         },
     };
 }

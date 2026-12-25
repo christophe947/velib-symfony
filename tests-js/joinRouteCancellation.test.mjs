@@ -66,6 +66,9 @@ function setup(waitAt, mode = 'bicycle', plannerPreview = null, mobile = false, 
     let selectedStation = station;
     let lastRoute;
     let onBackgroundFix;
+    let activeGpsWatch = null;
+    const clearedGpsWatches = [];
+    let startingBackground = false;
     let watchId = 0;
     let pendingPause;
     const pauseNext = (stage) => {
@@ -141,23 +144,29 @@ function setup(waitAt, mode = 'bicycle', plannerPreview = null, mobile = false, 
             },
             clearPlannerRoutePreview: () => effects.push('nettoyage aperçu planificateur'),
             clearNavigation() {}, showUserPosition() {}, setUserFollowing() {},
-            startBackgroundTracking() {}, stopBackgroundTracking() {}, setNavigationActive() {},
+            startBackgroundTracking() {}, stopBackgroundTracking() { panel.stop(); }, setNavigationActive() {},
             setNavigationMode() {}, showNavigationDestination() {},
         },
         compass: { activate: () => pauseAt('boussole'), stop() {}, reactivateIfEligible() {} },
         wakeLock: { start() {}, stop() {} },
     });
     const isNavigationStarted = () => navigationSession.isActive();
-    const panel = runInNewContext(`${functions}\n({ calculateJoinRoute, startJoinNavigation, toggleJoinMode, showRoutePlanner, closeRoutePlanner, updateStationPanel, stopNavigation, start, getValhallaRoute, ${onUserBreakChange} })`, {
-        Date,
+    const panel = runInNewContext(`${functions}\n({ calculateJoinRoute, startJoinNavigation, toggleJoinMode, showRoutePlanner, closeRoutePlanner, updateStationPanel, stopNavigation, start, stop, getValhallaRoute, ${onUserBreakChange} })`, {
+        Date, AbortController, DOMException, setTimeout, clearTimeout,
         navigator: { geolocation: {
-            getCurrentPosition(resolve, reject, options) {
-                calls.push('GPS');
-                gpsRequests.push({ ...options });
-                pauseAt('GPS').then((position = gpsFix) =>
-                    resolve({ coords: position, timestamp: position.timestamp }), reject);
+            getCurrentPosition() { assert.fail('Le parcours Rejoindre utilise le watch partagé'); },
+            watchPosition(listener, reject, options) {
+                onBackgroundFix = listener;
+                const id = activeGpsWatch = ++watchId;
+                if (!startingBackground) {
+                    calls.push('GPS');
+                    gpsRequests.push({ ...options });
+                    pauseAt('GPS').then((position = gpsFix) =>
+                        listener({ coords: position, timestamp: position.timestamp }), reject);
+                }
+                return id;
             },
-            watchPosition(listener) { onBackgroundFix = listener; return 0; },
+            clearWatch(id) { clearedGpsWatches.push(id); if (activeGpsWatch === id) activeGpsWatch = null; },
         } },
         async fetch(_url, { body }) {
             valhallaPayloads.push(JSON.parse(body));
@@ -233,9 +242,13 @@ function setup(waitAt, mode = 'bicycle', plannerPreview = null, mobile = false, 
     const choiceFor = (routeMode) => controls['.station-panel-join-option'].find((choice) => choice.dataset.routeMode === routeMode);
     return {
         effects, calls, camera, element, plannerElement, paneCalls, pauseNext, installedRoutes, watches,
-        routingRequests, valhallaPayloads, gpsRequests, markerPositions, navigationSession, ...initialPause,
+        routingRequests, valhallaPayloads, gpsRequests, markerPositions, navigationSession, clearedGpsWatches, ...initialPause,
         backgroundFix(position) {
-            panel.start();
+            if (activeGpsWatch === null) {
+                startingBackground = true;
+                panel.start();
+                startingBackground = false;
+            }
             onBackgroundFix({ coords: position, timestamp: position.timestamp });
         },
         closeStationPanel: () => panel.onUserBreakChange('bottom'),
@@ -267,6 +280,56 @@ function setup(waitAt, mode = 'bicycle', plannerPreview = null, mobile = false, 
 }
 
 for (const mode of ['pedestrian', 'bicycle']) {
+    for (const [label, accuracy, outcome, age = 2] of [
+        ['57 m', 57, 3_000], ['57 m puis 10 m', 57, 1_000], ['50 m', 50, 100],
+        ['100 m', 100, 3_000], ['101 m', 101, null], ['fix périmé à 3 s', 57, null, 8_000],
+    ]) {
+        test(`« Rejoindre » ${mode} : ${label}`, async (t) => {
+            let now = 100_000;
+            t.mock.method(Date, 'now', () => now);
+            t.mock.timers.enable({ apis: ['setTimeout'] });
+            const app = setup('GPS', mode);
+            const pending = app.start();
+            await app.waiting;
+            const advance = (ms) => { now += ms; t.mock.timers.tick(ms); };
+            advance(100);
+            const first = { ...gps, accuracy, timestamp: now - age };
+            app.release(first);
+            await new Promise(setImmediate);
+            let expected = first;
+            if (outcome !== 100) {
+                assert.equal(app.routingRequests.length, 0);
+                if (outcome === 1_000) {
+                    advance(900);
+                    expected = { ...gps, accuracy: 10, latitude: 48.03, timestamp: now };
+                    app.backgroundFix(expected);
+                } else {
+                    advance(2_899);
+                    assert.equal(app.routingRequests.length, 0);
+                    advance(1);
+                    if (outcome === null) {
+                        assert.equal(app.routingRequests.length, 0);
+                        advance(7_000);
+                    }
+                }
+            }
+            await pending;
+            if (outcome === null) {
+                assert.equal(app.routingRequests.length, 0);
+                assert.match(app.message.textContent, /récente ou précise/);
+            } else {
+                const [payload] = app.valhallaPayloads;
+                assert.deepEqual(payload.locations[0], { lat: expected.latitude, lon: expected.longitude });
+                assert.equal(app.routingRequests[0].from.timestamp, expected.timestamp);
+                assert.equal(payload.costing, mode);
+                if (mode === 'pedestrian') assert.equal(payload.costing_options.pedestrian.shortest, true);
+            }
+            assert.equal(app.gpsRequests.length, 1);
+            assert.equal(app.clearedGpsWatches.length, 1);
+            assert.equal(app.choice.disabled, false);
+        });
+    }
+
     test(`« Rejoindre » ${mode} utilise le fix récent de session pour le routing`, async (t) => {
         const now = 100_000;
         t.mock.method(Date, 'now', () => now);
@@ -315,6 +378,27 @@ test('« Rejoindre » prend le fix brut admissible le plus récent parmi le watc
     }
 });
 
+test('changer de mode avant de démarrer attend un nouveau fix admissible à 3 s', async (t) => {
+    let now = 100_000;
+    t.mock.method(Date, 'now', () => now);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const app = setup(undefined, 'pedestrian');
+    await app.start();
+    app.toggleMode();
+    now += 11_000;
+    const gpsWait = app.pauseNext('GPS');
+    const pending = app.start('bicycle');
+    await gpsWait.waiting;
+    gpsWait.release({ ...gps, accuracy: 57, timestamp: now - 2 });
+    await new Promise(setImmediate);
+    assert.equal(app.valhallaPayloads.length, 1);
+    now += 3_000;
+    t.mock.timers.tick(3_000);
+    await pending;
+    assert.deepEqual(app.valhallaPayloads.map(({ costing }) => costing), ['pedestrian', 'bicycle']);
+    assert.equal(app.clearedGpsWatches.length, 2);
+});
+
 test('« Rejoindre » réévalue le watch et la session pendant son unique acquisition', async (t) => {
     let now = 100_000;
     t.mock.method(Date, 'now', () => now);
@@ -323,16 +407,16 @@ test('« Rejoindre » réévalue le watch et la session pendant son unique acqui
     await scenario.waiting;
     now += 1_000;
     const watched = { ...gps, timestamp: now - 100, latitude: 48.02 };
-    scenario.backgroundFix(watched);
     scenario.navigationSession.rememberPosition({ ...gps, timestamp: now - 50, accuracy: 80 });
     const routing = scenario.pauseNext('Valhalla');
     scenario.release({ ...gps, timestamp: now - 10_001 });
+    scenario.backgroundFix(watched);
     await routing.waiting;
 
     assert.equal(scenario.routingRequests[0].from.timestamp, watched.timestamp);
     assert.deepEqual(scenario.valhallaPayloads[0].locations[0], { lat: watched.latitude, lon: watched.longitude });
     assert.deepEqual(scenario.markerPositions, []);
-    assert.deepEqual(scenario.gpsRequests, [{ enableHighAccuracy: true, timeout: 10_000, maximumAge: 10_000 }]);
+    assert.deepEqual(scenario.gpsRequests, [{ enableHighAccuracy: true, timeout: 10_000, maximumAge: 0 }]);
     scenario.backgroundFix({ ...watched, timestamp: now, latitude: 48.03 });
     routing.release();
     await calculating;
@@ -354,12 +438,16 @@ test('« Rejoindre » mémorise et affiche la référence ponctuelle transmise a
 test('« Rejoindre » refuse les fixes inadmissibles avant Valhalla et libère le bouton', async (t) => {
     const now = 100_000;
     t.mock.method(Date, 'now', () => now);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     for (const invalid of [
         { timestamp: now - 10_001 }, { timestamp: now + 1 }, { timestamp: NaN }, { timestamp: 0 },
-        { latitude: 91 }, { longitude: -181 }, { accuracy: 50.01 }, { accuracy: -1 }, { accuracy: Infinity },
+        { latitude: 91 }, { longitude: -181 }, { accuracy: 101 }, { accuracy: -1 }, { accuracy: Infinity },
     ]) {
         const scenario = setup(undefined, 'bicycle', null, false, { gpsFix: { ...gps, timestamp: now, ...invalid } });
-        await scenario.start();
+        const calculating = scenario.start();
+        await new Promise(setImmediate);
+        t.mock.timers.tick(10_000);
+        await calculating;
         assert.deepEqual(scenario.valhallaPayloads, []);
         assert.deepEqual(scenario.markerPositions, []);
         assert.deepEqual(scenario.effects, []);
@@ -373,13 +461,18 @@ test('« Rejoindre » refuse les fixes inadmissibles avant Valhalla et libère l
 
 for (const [code, expectedError] of [[1, /refusée/], [2, null], [3, /expiré/], [3, null]]) {
     test(`« Rejoindre » après erreur GPS ${code} avec ${expectedError ? 'échec' : 'repli'}`, async (t) => {
-        t.mock.method(Date, 'now', () => 100_000);
+        let now = 100_000;
+        t.mock.method(Date, 'now', () => now);
+        t.mock.timers.enable({ apis: ['setTimeout'] });
         const scenario = setup('GPS');
         const calculating = scenario.start();
         await scenario.waiting;
         const lateFix = { ...gps, timestamp: 99_500 };
         if (code !== 3 || !expectedError) scenario.navigationSession.rememberPosition(lateFix);
         scenario.reject({ code });
+        await new Promise(setImmediate);
+        now += expectedError ? 10_000 : 3_000;
+        t.mock.timers.tick(expectedError ? 10_000 : 3_000);
         await calculating;
         assert.equal(scenario.choice.disabled, false);
         assert.equal(scenario.gpsRequests.length, 1);
@@ -400,6 +493,7 @@ for (const cancel of ['selectAnotherStation', 'closeStationPanel', 'startOtherNa
         await scenario[cancel]();
         scenario.release();
         await calculating;
+        assert.equal(scenario.clearedGpsWatches.length, 1);
         assert.equal(scenario.navigationSession.getLastKnownPosition(), null);
         assert.deepEqual(scenario.markerPositions, []);
         assert.deepEqual(scenario.valhallaPayloads, []);

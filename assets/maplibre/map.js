@@ -249,25 +249,27 @@ class RecenterControl {
                 this.button.setAttribute('aria-busy', 'true');
 
                 const startedAt = Date.now();
-                let position, latest;
+                let position, latest, applicablePolicy;
                 do {
-                    ({ position } = await userTracking.waitForRecentUserPosition(policy, {
+                    const result = await userTracking.waitForRecentUserPosition(policy, {
                         signal: acquisition.signal,
                         startedAt,
                         getAdditionalPositions: () => [camera.getLastGpsPosition()],
                         acceptPosition: (fix) => fix.timestamp >= (camera.getLastGpsPosition()?.timestamp ?? 0),
-                    }));
+                    });
                     if (!isCurrent() || isNavigationActive) return;
+                    position = result.position;
+                    applicablePolicy = { ...policy, maximumAccuracy: result.maximumAccuracy ?? policy.maximumAccuracy };
                     latest = camera.getLastGpsPosition();
                     // Un callback a pu avancer la caméra entre la sélection et la reprise du await.
                 } while (position && latest?.timestamp > position.timestamp &&
-                    !userTracking.isUsableGpsPosition(latest, policy));
+                    !userTracking.isUsableGpsPosition(latest, applicablePolicy));
 
                 // Un fix déjà accepté peut être en cours d’interpolation ou provenir d’une écriture ponctuelle.
-                const preserveInterpolation = position !== null && userTracking.isUsableGpsPosition(latest, policy) &&
+                const preserveInterpolation = position !== null && userTracking.isUsableGpsPosition(latest, applicablePolicy) &&
                     latest.timestamp >= position.timestamp;
                 if (preserveInterpolation) position = latest;
-                if (!userTracking.isUsableGpsPosition(position, userTracking.STANDARD_GPS_POSITION_POLICY)) {
+                if (!userTracking.isUsableGpsPosition(position, applicablePolicy)) {
                     alert('La position GPS n’est pas assez récente ou précise. Réessaie.');
                     return;
                 }
